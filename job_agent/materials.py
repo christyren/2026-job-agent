@@ -328,19 +328,20 @@ LONG_WINDOW_CHARS = 20
 # $0.000582 -> $0.000606 (+4%, ~$0.005 on 200 jobs) — noise-level.
 # Lesson: a threshold is a claim about where signal ends and noise
 # begins; moving it one notch and re-measuring is how you check it.
-# Iteration 2026-11-26: 5 -> 6 probed and reverted. At 6, Kafka (5)
-# and CI/CD (5) drop out of "dense": Kafka's quote did NOT move —
-# the ", " right after the anchor pins the end cut, so window 20
-# and window 30 snap to the same "MySQL, NoSQL, S3, Kafka"
-# (threshold alone does not decide the quote; it interacts with the
-# cut rule). CI/CD DID move: "DevOps: Linux, CI/CD, Docker" (29)
-# -> "DevOps: Linux, CI/CD, Docker, CloudFormation" (45) — but the
-# DevOps sentence is a pure item list, so the extra 16 chars are
-# another list item, not context. Docker (6) stayed tight. Recall
+# Iteration 2026-11-27: 5 -> 7 probed and reverted (sweep complete:
+# 4 -> 5 -> 6 -> 7). At 7, Docker (6) also drops out of "dense":
+# "Linux, CI/CD, Docker, CloudFormation" (38) -> "DevOps: Linux,
+# CI/CD, Docker, CloudFormation, CDK" (49) — the extra 11 chars are
+# the "DevOps: " list label plus one more item (CDK), again not
+# context. Kafka (5) still does not move (cut pinned by the adjacent
+# ", ", same as at 6); CI/CD stays at its 6-probe value (45). Recall
 # unchanged 70%/85%/100%, checker still 8/8 + 8/8, but strong cost
-# per grounded point rose $0.000606 -> $0.000638 (+5%) for zero
-# recall gain. Decision: keep 5. Exactly one test went red at 6
-# (the CI/CD pin), which is the test suite doing its job.
+# per grounded point rose $0.000606 -> $0.000649 (+7%) for zero
+# recall gain. Four notches swept, the knob is saturated: 5 is the
+# last setting that buys readability without paying for list items.
+# Decision: keep 5, and stop sweeping this threshold — the next
+# improvement has to come from a different factor (see
+# docs/threshold-sensitivity.md, experiment 3), not a fifth notch.
 DENSE_NEIGHBORHOOD_SEPARATORS = 5
 DENSE_WINDOW_CHARS = 15
 
