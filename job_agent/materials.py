@@ -342,6 +342,14 @@ LONG_WINDOW_CHARS = 20
 # Decision: keep 5, and stop sweeping this threshold — the next
 # improvement has to come from a different factor (see
 # docs/threshold-sensitivity.md, experiment 3), not a fifth notch.
+# Iteration 2026-11-28: 2x2 factorial (threshold 5 vs 6 x LONG_WINDOW 20
+# vs 30), experiments/factorial_2x2.py. (5,30) == (6,30) word for word:
+# when LONG_WINDOW equals the base window, the dense tightening does
+# nothing for medium sentences and the only long sentence is non-dense
+# at both thresholds, so the threshold knob goes completely dead in the
+# W30 column. Kafka is invariant in all four cells (both cuts pinned by
+# adjacent separators). Keep 5 / 20; record the pair together, not the
+# threshold alone. See docs/threshold-sensitivity.md, experiment 4.
 DENSE_NEIGHBORHOOD_SEPARATORS = 5
 DENSE_WINDOW_CHARS = 15
 
