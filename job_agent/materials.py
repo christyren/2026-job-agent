@@ -350,6 +350,16 @@ LONG_WINDOW_CHARS = 20
 # W30 column. Kafka is invariant in all four cells (both cuts pinned by
 # adjacent separators). Keep 5 / 20; record the pair together, not the
 # threshold alone. See docs/threshold-sensitivity.md, experiment 4.
+# Iteration 2026-11-29: window-25 single-point probe (threshold stays
+# 5), experiments/window_25_probe.py. 7/7 predictions exact: Docker
+# 36 -> 49 and Substrate 32 -> 49 (both the same strings as W30),
+# the other five quotes unchanged. CI/CD stays 28 by ONE char: its
+# right-hand ", " at 44 needs end >= 46, but end = 20+25 = 45, and
+# rfind's half-open end skips it -- it flips at window 26, not 25.
+# The window knob is not monotone per quote: each quote flips at its
+# own window (Docker 21, Substrate 21, CI/CD 26). Cost lands between
+# W20 and W30 (strong $0.000625). Decision unchanged: keep 5 / 20.
+# See docs/threshold-sensitivity.md, experiment 5.
 DENSE_NEIGHBORHOOD_SEPARATORS = 5
 DENSE_WINDOW_CHARS = 15
 
