@@ -360,6 +360,20 @@ LONG_WINDOW_CHARS = 20
 # own window (Docker 21, Substrate 21, CI/CD 26). Cost lands between
 # W20 and W30 (strong $0.000625). Decision unchanged: keep 5 / 20.
 # See docs/threshold-sensitivity.md, experiment 5.
+# Iteration 2026-11-30: window-26 single-point probe (threshold stays
+# 5), experiments/window_26_probe.py. 7/7 quote predictions exact:
+# CI/CD flips 28 -> 44 (end = 46, the ", " at 44 finally fits inside
+# the half-open [20, 46)), the other six unchanged -- so the (5,26)
+# quote set EQUALS the (5,30) set and the window knob saturates at 26
+# for these 7 quotes. But the cost prediction missed: strong
+# $0.000632, not the W30 $0.000649. The 7 probe quotes are a sample,
+# not the whole cost surface: the eval's 17 points include 4 more
+# quotes (SQL / ASP.NET Core / microservices in eval-m03/m04/m05)
+# whose flip points sit between 27 and 30, so they are still short at
+# W26. Lesson: a probe that pins 7 quotes can be 7/7 right and still
+# miss a metric that reads a wider surface -- match the probe's scope
+# to the metric's scope. Decision unchanged: keep 5 / 20.
+# See docs/threshold-sensitivity.md, experiment 6.
 DENSE_NEIGHBORHOOD_SEPARATORS = 5
 DENSE_WINDOW_CHARS = 15
 
