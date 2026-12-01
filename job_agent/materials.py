@@ -360,20 +360,22 @@ LONG_WINDOW_CHARS = 20
 # own window (Docker 21, Substrate 21, CI/CD 26). Cost lands between
 # W20 and W30 (strong $0.000625). Decision unchanged: keep 5 / 20.
 # See docs/threshold-sensitivity.md, experiment 5.
-# Iteration 2026-11-30: window-26 single-point probe (threshold stays
-# 5), experiments/window_26_probe.py. 7/7 quote predictions exact:
-# CI/CD flips 28 -> 44 (end = 46, the ", " at 44 finally fits inside
-# the half-open [20, 46)), the other six unchanged -- so the (5,26)
-# quote set EQUALS the (5,30) set and the window knob saturates at 26
-# for these 7 quotes. But the cost prediction missed: strong
-# $0.000632, not the W30 $0.000649. The 7 probe quotes are a sample,
-# not the whole cost surface: the eval's 17 points include 4 more
-# quotes (SQL / ASP.NET Core / microservices in eval-m03/m04/m05)
-# whose flip points sit between 27 and 30, so they are still short at
-# W26. Lesson: a probe that pins 7 quotes can be 7/7 right and still
-# miss a metric that reads a wider surface -- match the probe's scope
-# to the metric's scope. Decision unchanged: keep 5 / 20.
-# See docs/threshold-sensitivity.md, experiment 6.
+# Iteration 2026-12-01: window 27-30 four-cell probe (threshold stays
+# 5), experiments/window_27_30_probe.py. 12/12 predictions exact:
+# SQL flips at 27 (44 -> 48, its SECOND flip -- the first was at 23,
+# already behind us at W26, so the 11/30 note "flip points in 27-30"
+# was half wrong: one quote can have several flip points); W28 flips
+# NOTHING (empty cell, byte-identical to W27); microservices flips at
+# 29 (37 -> 51); ASP.NET Core flips at 30 (38 -> 53). Cost lands
+# exactly on the measured W30 values: strong $0.000649 per grounded
+# point, checked pipeline $0.012213 -- the 11/30 cost miss is fully
+# explained, and the probe scope finally matches the cost scope.
+# Responsibility, AutoFA-style: an eval-coverage failure (probe scope
+# != metric scope), owned by the probe design, not the window code.
+# Decision unchanged: keep 5 / 20. The window knob is now fully
+# swept: every quote's flip points are located (Kafka none, CI/CD 26,
+# Docker 21, Substrate 21, SQL 23/27, microservices 29, ASP.NET Core
+# 30). See docs/threshold-sensitivity.md, experiment 7.
 DENSE_NEIGHBORHOOD_SEPARATORS = 5
 DENSE_WINDOW_CHARS = 15
 

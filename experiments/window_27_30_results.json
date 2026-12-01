@@ -1,0 +1,262 @@
+{
+  "T5xW27": {
+    "threshold": 5,
+    "window": 27,
+    "quotes": {
+      "Kafka": "MySQL, NoSQL, S3, Kafka",
+      "CI/CD": "DevOps: Linux, CI/CD, Docker, CloudFormation",
+      "Docker": "DevOps: Linux, CI/CD, Docker, CloudFormation, CDK",
+      "REST API": "distributed systems, REST APIs, microservices",
+      "Spark": "data pipelines using Spark, PySpark, Hadoop, APIs",
+      "Substrate": "integration between Substrate and Item Query data",
+      "Java": "Programming: Java, C#, Python, JavaScript, TypeScript."
+    },
+    "quote_lengths": {
+      "Kafka": 23,
+      "CI/CD": 44,
+      "Docker": 49,
+      "REST API": 45,
+      "Spark": 49,
+      "Substrate": 49,
+      "Java": 54
+    },
+    "materials_recall": {
+      "cheap": 0.7,
+      "mid": 0.85,
+      "strong": 1.0
+    },
+    "materials_gap_accuracy": {
+      "cheap": 1.0,
+      "mid": 1.0,
+      "strong": 1.0
+    },
+    "materials_grounded_rate": {
+      "cheap": 1.0,
+      "mid": 1.0,
+      "strong": 1.0
+    },
+    "strong_cost_per_point": 0.000636,
+    "cascade_cost_per_point": 0.000599,
+    "checker": {
+      "detected": 8,
+      "repaired": 8,
+      "checked_pipeline_cost_usd": 0.011969
+    },
+    "tests_run": 241,
+    "tests_failed": 4,
+    "tests_errored": 0,
+    "failed_test_ids": [
+      "test_materials.TestAdaptiveWindow.test_window_bands_and_boundaries",
+      "test_materials.TestDenseNeighborhoodWindow.test_dense_flag_tightens_one_notch_per_band",
+      "test_materials.TestDenseNeighborhoodWindow.test_dense_medium_quotes_tighten_but_stay_verbatim",
+      "test_materials.TestDenseNeighborhoodWindow.test_prose_head_anchor_does_not_tighten"
+    ],
+    "eval_quotes": {
+      "eval-m03 SQL": "Data and messaging: SQL Server, MySQL, NoSQL, S3",
+      "eval-m04 ASP.NET Core": "Spring Boot, ASP.NET Core, AWS, Azure.",
+      "eval-m04 SQL": "Data and messaging: SQL Server, MySQL, NoSQL, S3",
+      "eval-m05 microservices": "REST APIs, microservices, Spring Boot"
+    },
+    "eval_quote_lengths": {
+      "eval-m03 SQL": 48,
+      "eval-m04 ASP.NET Core": 38,
+      "eval-m04 SQL": 48,
+      "eval-m05 microservices": 37
+    }
+  },
+  "T5xW28": {
+    "threshold": 5,
+    "window": 28,
+    "quotes": {
+      "Kafka": "MySQL, NoSQL, S3, Kafka",
+      "CI/CD": "DevOps: Linux, CI/CD, Docker, CloudFormation",
+      "Docker": "DevOps: Linux, CI/CD, Docker, CloudFormation, CDK",
+      "REST API": "distributed systems, REST APIs, microservices",
+      "Spark": "data pipelines using Spark, PySpark, Hadoop, APIs",
+      "Substrate": "integration between Substrate and Item Query data",
+      "Java": "Programming: Java, C#, Python, JavaScript, TypeScript."
+    },
+    "quote_lengths": {
+      "Kafka": 23,
+      "CI/CD": 44,
+      "Docker": 49,
+      "REST API": 45,
+      "Spark": 49,
+      "Substrate": 49,
+      "Java": 54
+    },
+    "materials_recall": {
+      "cheap": 0.7,
+      "mid": 0.85,
+      "strong": 1.0
+    },
+    "materials_gap_accuracy": {
+      "cheap": 1.0,
+      "mid": 1.0,
+      "strong": 1.0
+    },
+    "materials_grounded_rate": {
+      "cheap": 1.0,
+      "mid": 1.0,
+      "strong": 1.0
+    },
+    "strong_cost_per_point": 0.000636,
+    "cascade_cost_per_point": 0.000599,
+    "checker": {
+      "detected": 8,
+      "repaired": 8,
+      "checked_pipeline_cost_usd": 0.011969
+    },
+    "tests_run": 241,
+    "tests_failed": 4,
+    "tests_errored": 0,
+    "failed_test_ids": [
+      "test_materials.TestAdaptiveWindow.test_window_bands_and_boundaries",
+      "test_materials.TestDenseNeighborhoodWindow.test_dense_flag_tightens_one_notch_per_band",
+      "test_materials.TestDenseNeighborhoodWindow.test_dense_medium_quotes_tighten_but_stay_verbatim",
+      "test_materials.TestDenseNeighborhoodWindow.test_prose_head_anchor_does_not_tighten"
+    ],
+    "eval_quotes": {
+      "eval-m03 SQL": "Data and messaging: SQL Server, MySQL, NoSQL, S3",
+      "eval-m04 ASP.NET Core": "Spring Boot, ASP.NET Core, AWS, Azure.",
+      "eval-m04 SQL": "Data and messaging: SQL Server, MySQL, NoSQL, S3",
+      "eval-m05 microservices": "REST APIs, microservices, Spring Boot"
+    },
+    "eval_quote_lengths": {
+      "eval-m03 SQL": 48,
+      "eval-m04 ASP.NET Core": 38,
+      "eval-m04 SQL": 48,
+      "eval-m05 microservices": 37
+    }
+  },
+  "T5xW29": {
+    "threshold": 5,
+    "window": 29,
+    "quotes": {
+      "Kafka": "MySQL, NoSQL, S3, Kafka",
+      "CI/CD": "DevOps: Linux, CI/CD, Docker, CloudFormation",
+      "Docker": "DevOps: Linux, CI/CD, Docker, CloudFormation, CDK",
+      "REST API": "distributed systems, REST APIs, microservices",
+      "Spark": "data pipelines using Spark, PySpark, Hadoop, APIs",
+      "Substrate": "integration between Substrate and Item Query data",
+      "Java": "Programming: Java, C#, Python, JavaScript, TypeScript."
+    },
+    "quote_lengths": {
+      "Kafka": 23,
+      "CI/CD": 44,
+      "Docker": 49,
+      "REST API": 45,
+      "Spark": 49,
+      "Substrate": 49,
+      "Java": 54
+    },
+    "materials_recall": {
+      "cheap": 0.7,
+      "mid": 0.85,
+      "strong": 1.0
+    },
+    "materials_gap_accuracy": {
+      "cheap": 1.0,
+      "mid": 1.0,
+      "strong": 1.0
+    },
+    "materials_grounded_rate": {
+      "cheap": 1.0,
+      "mid": 1.0,
+      "strong": 1.0
+    },
+    "strong_cost_per_point": 0.000642,
+    "cascade_cost_per_point": 0.000605,
+    "checker": {
+      "detected": 8,
+      "repaired": 8,
+      "checked_pipeline_cost_usd": 0.012078
+    },
+    "tests_run": 241,
+    "tests_failed": 4,
+    "tests_errored": 0,
+    "failed_test_ids": [
+      "test_materials.TestAdaptiveWindow.test_window_bands_and_boundaries",
+      "test_materials.TestDenseNeighborhoodWindow.test_dense_flag_tightens_one_notch_per_band",
+      "test_materials.TestDenseNeighborhoodWindow.test_dense_medium_quotes_tighten_but_stay_verbatim",
+      "test_materials.TestDenseNeighborhoodWindow.test_prose_head_anchor_does_not_tighten"
+    ],
+    "eval_quotes": {
+      "eval-m03 SQL": "Data and messaging: SQL Server, MySQL, NoSQL, S3",
+      "eval-m04 ASP.NET Core": "Spring Boot, ASP.NET Core, AWS, Azure.",
+      "eval-m04 SQL": "Data and messaging: SQL Server, MySQL, NoSQL, S3",
+      "eval-m05 microservices": "REST APIs, microservices, Spring Boot, ASP.NET Core"
+    },
+    "eval_quote_lengths": {
+      "eval-m03 SQL": 48,
+      "eval-m04 ASP.NET Core": 38,
+      "eval-m04 SQL": 48,
+      "eval-m05 microservices": 51
+    }
+  },
+  "T5xW30": {
+    "threshold": 5,
+    "window": 30,
+    "quotes": {
+      "Kafka": "MySQL, NoSQL, S3, Kafka",
+      "CI/CD": "DevOps: Linux, CI/CD, Docker, CloudFormation",
+      "Docker": "DevOps: Linux, CI/CD, Docker, CloudFormation, CDK",
+      "REST API": "distributed systems, REST APIs, microservices",
+      "Spark": "data pipelines using Spark, PySpark, Hadoop, APIs",
+      "Substrate": "integration between Substrate and Item Query data",
+      "Java": "Programming: Java, C#, Python, JavaScript, TypeScript."
+    },
+    "quote_lengths": {
+      "Kafka": 23,
+      "CI/CD": 44,
+      "Docker": 49,
+      "REST API": 45,
+      "Spark": 49,
+      "Substrate": 49,
+      "Java": 54
+    },
+    "materials_recall": {
+      "cheap": 0.7,
+      "mid": 0.85,
+      "strong": 1.0
+    },
+    "materials_gap_accuracy": {
+      "cheap": 1.0,
+      "mid": 1.0,
+      "strong": 1.0
+    },
+    "materials_grounded_rate": {
+      "cheap": 1.0,
+      "mid": 1.0,
+      "strong": 1.0
+    },
+    "strong_cost_per_point": 0.000649,
+    "cascade_cost_per_point": 0.000613,
+    "checker": {
+      "detected": 8,
+      "repaired": 8,
+      "checked_pipeline_cost_usd": 0.012213
+    },
+    "tests_run": 241,
+    "tests_failed": 4,
+    "tests_errored": 0,
+    "failed_test_ids": [
+      "test_materials.TestAdaptiveWindow.test_window_bands_and_boundaries",
+      "test_materials.TestDenseNeighborhoodWindow.test_dense_flag_tightens_one_notch_per_band",
+      "test_materials.TestDenseNeighborhoodWindow.test_dense_medium_quotes_tighten_but_stay_verbatim",
+      "test_materials.TestDenseNeighborhoodWindow.test_prose_head_anchor_does_not_tighten"
+    ],
+    "eval_quotes": {
+      "eval-m03 SQL": "Data and messaging: SQL Server, MySQL, NoSQL, S3",
+      "eval-m04 ASP.NET Core": "microservices, Spring Boot, ASP.NET Core, AWS, Azure.",
+      "eval-m04 SQL": "Data and messaging: SQL Server, MySQL, NoSQL, S3",
+      "eval-m05 microservices": "REST APIs, microservices, Spring Boot, ASP.NET Core"
+    },
+    "eval_quote_lengths": {
+      "eval-m03 SQL": 48,
+      "eval-m04 ASP.NET Core": 53,
+      "eval-m04 SQL": 48,
+      "eval-m05 microservices": 51
+    }
+  }
+}
