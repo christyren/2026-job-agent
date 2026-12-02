@@ -221,6 +221,50 @@
   串记、不要按"某条引文翻在哪一格"记单数；**空格也是证据**（W28 什么都
   不翻，恰恰证明 27/29/30 三个翻转点各不相邻、互不干扰）。
 
+## 实验 8：base 窗口 30→15 探针（2026-12-02，迭代 26，决定：留 30 / 20 / 5）
+
+- **一个旋钮，两个效果**：base 窗口既是密度测量的尺子（medium 句在锚点
+  两侧各量 base 个字符数分隔符），又是非 dense medium 句自己的窗口。
+  30→15 之后，7 条探针 + 4 条 eval 引文里**没有一个锚点还算 dense**
+  （Kafka 5→4、CI/CD 6→4、Docker 6→3、REST API 5→2、Spark 4→2、
+  SQL 5→3、ASP.NET Core 5→4、microservices 5→4，全掉到 5 以下）——
+  dense 分支在这份语料上彻底死了。同时非 dense medium 窗口也从 30
+  缩到 15。长句（Substrate）和短句（Java）完全不受 base 影响。
+- **实测（预测 10/11 全中）**：Kafka 23→16 "NoSQL, S3, Kafka"、
+  Docker 36→13 "CI/CD, Docker"、Spark 49→20 "using Spark, PySpark"、
+  SQL 37→10 "SQL Server"（两处实例同串）；REST API 45→整句 104
+  （stub 回退：切完只剩 9 字 < anchor+4=12，宁可还整句）；CI/CD 28、
+  microservices 37、ASP.NET Core 38、Substrate 32、Java 54 **全不动**
+  ——切口恰好落在同一批分隔符上，dense 掉档也没改变结果。
+- **唯一预测错的是 Kafka**：手算说 9 字 "S3, Kafka"，实测 16 字
+  "NoSQL, S3, Kafka"。左切口 start=39 没错，错在我把 39 号位读成了
+  "S3"——39 号位其实是 "NoSQL"。切口规则本身完全按预测走，是我读
+  串读短了一项。教训：手算预测要逐字数位置，不能凭"感觉"读串。
+- **成本跟着变，但变幅要按口径算**：强档每要点 $0.000649→**$0.000529**、
+  checked 总计 $0.012213→**$0.01004**。成本面的 4 条引文共 149→95 字，
+  省的是输出 token；但 REST API 膨胀到整句（45→104）是探针才有的变化，
+  成本面根本读不到它——探针口径 ≠ 指标口径的老教训又出现一次，
+  这次是反方向：探针里最大的变化，指标上完全看不见。
+- **红测试 8 个，预测中 7 个**：漏掉的是 test_checker.py 里
+  test_minimal_quote_is_the_sentence_that_names_it——它和 materials
+  里那个测试钉的是**同一个 45 字 REST API 引文**，一个值可以在两个
+  文件里被钉住。8 个红全是 base-30 旧值的钉子，241 测试在常数恢复
+  30 后全绿；决策指标全程不动（recall 70%/85%/100%、gap 100%、
+  grounded 100%、checker 8/8 + 8/8）。
+- **探针方法本身的收获（今天最值得记的一条）**：`QUOTE_WINDOW_CHARS`
+  只出现在 `_adaptive_window` 的**默认参数**里（`base: int =
+  QUOTE_WINDOW_CHARS`），Python 的默认参数在函数定义时绑定一次，
+  之后改模块属性完全没用——这就是为什么 LONG_WINDOW 能 monkeypatch
+  着扫、base 不行（LONG 是函数体内每次读的模块全局量）。探针只好
+  临时改文件里的常数、放 fresh 子进程里跑、最后在 finally 里恢复，
+  `git diff` 验明 materials.py 零改动。这是 Python 面试常考的 gotcha，
+  今天是真凭实据撞上的。
+- **结论不变：留 30 / 20 / 5**。base 15 让引文更短、成本更低，但代价
+  是 REST API 的引文直接退回整句、Kafka/Docker/Spark 的上下文被砍到
+  只剩一两个邻居——省下的每要点 $0.00012 买的是更差的证据质量。
+  诊断指标（引文长度、成本）动了，决策指标（recall、checker）没动，
+  不值得换。
+
 ## 方法论备忘
 
 - **一次只动一个参数（One-at-a-time, OFAT）**：动两个就分不清是谁的效果。今天只动阈值，窗口、切口规则、测试集全不动。

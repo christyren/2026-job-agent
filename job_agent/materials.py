@@ -376,6 +376,24 @@ LONG_WINDOW_CHARS = 20
 # swept: every quote's flip points are located (Kafka none, CI/CD 26,
 # Docker 21, Substrate 21, SQL 23/27, microservices 29, ASP.NET Core
 # 30). See docs/threshold-sensitivity.md, experiment 7.
+# Iteration 2026-12-02: base-window probe (QUOTE_WINDOW_CHARS 30 ->
+# 15), experiments/base_window_15_probe.py. One knob, two effects:
+# the density neighbourhood shrinks (no anchor in the corpus stays
+# dense -- counts 5-6 drop to 2-4) AND the non-dense medium window
+# shrinks with it. Results: Kafka 23 -> 16 "NoSQL, S3, Kafka",
+# Docker 36 -> 13 "CI/CD, Docker", Spark 49 -> 20 "using Spark,
+# PySpark", SQL 37 -> 10 "SQL Server"; REST API 45 -> whole sentence
+# 104 (stub fallback: 9 < anchor+4); CI/CD 28, microservices 37,
+# ASP.NET Core 38, Substrate 32, Java 54 all UNCHANGED. Strong cost
+# $0.000649 -> $0.000529, checked $0.012213 -> $0.01004. 10/11 quote
+# predictions exact (Kafka hand-slip: start=39 is "NoSQL", not
+# "S3"); 8 red tests, 7 predicted (missed the REST API pin in
+# test_checker.py). Gotcha found while probing: QUOTE_WINDOW_CHARS
+# is only a DEFAULT argument of _adaptive_window, bound once at def
+# time -- monkeypatching the module attribute changes nothing; the
+# probe edits the file value and runs in a fresh subprocess.
+# Decision unchanged: keep 30 / 20 / 5. See
+# docs/threshold-sensitivity.md, experiment 8.
 DENSE_NEIGHBORHOOD_SEPARATORS = 5
 DENSE_WINDOW_CHARS = 15
 

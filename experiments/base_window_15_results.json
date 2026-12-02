@@ -1,0 +1,72 @@
+{
+  "T5xBASE15": {
+    "threshold": 5,
+    "window": 20,
+    "quotes": {
+      "Kafka": "NoSQL, S3, Kafka",
+      "CI/CD": "DevOps: Linux, CI/CD, Docker",
+      "Docker": "CI/CD, Docker",
+      "REST API": "Backend and cloud: distributed systems, REST APIs, microservices, Spring Boot, ASP.NET Core, AWS, Azure.",
+      "Spark": "using Spark, PySpark",
+      "Substrate": "between Substrate and Item Query",
+      "Java": "Programming: Java, C#, Python, JavaScript, TypeScript."
+    },
+    "quote_lengths": {
+      "Kafka": 16,
+      "CI/CD": 28,
+      "Docker": 13,
+      "REST API": 104,
+      "Spark": 20,
+      "Substrate": 32,
+      "Java": 54
+    },
+    "materials_recall": {
+      "cheap": 0.7,
+      "mid": 0.85,
+      "strong": 1.0
+    },
+    "materials_gap_accuracy": {
+      "cheap": 1.0,
+      "mid": 1.0,
+      "strong": 1.0
+    },
+    "materials_grounded_rate": {
+      "cheap": 1.0,
+      "mid": 1.0,
+      "strong": 1.0
+    },
+    "strong_cost_per_point": 0.000529,
+    "cascade_cost_per_point": 0.000493,
+    "checker": {
+      "detected": 8,
+      "repaired": 8,
+      "checked_pipeline_cost_usd": 0.01004
+    },
+    "tests_run": 241,
+    "tests_failed": 8,
+    "tests_errored": 0,
+    "failed_test_ids": [
+      "test_checker.TestMinimalQuote.test_minimal_quote_is_the_sentence_that_names_it",
+      "test_materials.TestAdaptiveWindow.test_medium_sentence_quotes_only_dense_ones_move",
+      "test_materials.TestAdaptiveWindow.test_window_bands_and_boundaries",
+      "test_materials.TestDenseNeighborhoodWindow.test_dense_flag_tightens_one_notch_per_band",
+      "test_materials.TestDenseNeighborhoodWindow.test_dense_medium_quotes_tighten_but_stay_verbatim",
+      "test_materials.TestKwicSnippets.test_kafka_quote_is_a_snippet_not_the_whole_sentence",
+      "test_materials.TestKwicSnippets.test_rest_api_snippet_cuts_at_a_separator_not_mid_phrase",
+      "test_materials.TestKwicSnippets.test_spark_quote_comes_from_the_data_ai_chunk"
+    ],
+    "eval_quotes": {
+      "eval-m03 SQL": "SQL Server",
+      "eval-m04 ASP.NET Core": "Spring Boot, ASP.NET Core, AWS, Azure.",
+      "eval-m04 SQL": "SQL Server",
+      "eval-m05 microservices": "REST APIs, microservices, Spring Boot"
+    },
+    "eval_quote_lengths": {
+      "eval-m03 SQL": 10,
+      "eval-m04 ASP.NET Core": 38,
+      "eval-m04 SQL": 10,
+      "eval-m05 microservices": 37
+    },
+    "base_window": 15
+  }
+}
