@@ -321,6 +321,49 @@ def score_jobs_batch(source: str = "eval") -> dict:
     return build_batch_from_source(source)
 
 
+def submission_gate(action: str = "check", app_id: str = "",
+                    approver: str = "human", note: str = "",
+                    verdict: str = "", checker_passed: bool | None = None) -> dict:
+    """Iteration 2026-12-03 tool: the hard submission guardrail.
+
+    action='check'   -> run the gate for one application: allowed only
+                         when a human approval is on file AND the
+                         tracking status is materials_ready AND the
+                         scoring verdict is 'match' AND the checker
+                         passed the draft AND the company is not paused
+                         in long-term memory. Anything unverified
+                         fails; the gate never guesses.
+    action='approve' -> record a human approval for app_id (append-only
+                         ledger data/approvals.json), then report the
+                         gate verdict. Approving alone never submits.
+    action='revoke'  -> record a human revocation, then report the gate.
+    verdict / checker_passed are the pipeline's own outputs, passed in
+    by the caller ('' / None = unknown -> the gate denies). The gate
+    itself never submits an application: allowed=True means a human may
+    submit it in their own browser.
+    """
+    from . import guardrails
+
+    if not app_id:
+        raise ValueError("submission_gate needs app_id")
+    if action == "approve":
+        record = guardrails.approve(app_id, approver=approver, note=note)
+        return {"action": "approve", "record": record,
+                "gate": guardrails.check_submission(
+                    app_id, verdict=verdict or None,
+                    checker_passed=checker_passed)}
+    if action == "revoke":
+        record = guardrails.revoke(app_id, approver=approver, note=note)
+        return {"action": "revoke", "record": record,
+                "gate": guardrails.check_submission(
+                    app_id, verdict=verdict or None,
+                    checker_passed=checker_passed)}
+    if action == "check":
+        return guardrails.check_submission(
+            app_id, verdict=verdict or None, checker_passed=checker_passed)
+    raise ValueError(f"unknown action: {action} (use 'check', 'approve' or 'revoke')")
+
+
 # Registry: name -> python function. The agent loop dispatches through this dict.
 TOOL_FUNCTIONS = {
     "get_preferences": get_preferences,
@@ -335,6 +378,7 @@ TOOL_FUNCTIONS = {
     "draft_materials_cascade": draft_materials_cascade,
     "draft_materials_checked": draft_materials_checked,
     "draft_materials_traced": draft_materials_traced,
+    "submission_gate": submission_gate,
 }
 
 # Schemas in Anthropic Messages API format: name + description + input_schema (JSON Schema).
@@ -466,6 +510,22 @@ TOOL_SCHEMAS = [
                 "source": {"type": "string", "enum": ["eval", "store"], "description": "Which jobs to batch-score: the labelled eval set, or the stored jobs"},
             },
             "required": [],
+        },
+    },
+    {
+        "name": "submission_gate",
+        "description": "The hard guardrail in front of submitting a job application (deterministic code, not a prompt): action='check' runs the gate for one application id and reports allowed=true only when ALL five checks pass — a human approval is recorded in the append-only ledger, the tracking status is materials_ready, the scoring verdict is 'match', the checker passed the draft, and the company is not paused in long-term memory; anything unverified fails, and the gate never submits anything itself (allowed means a human may submit it in their own browser). action='approve' records a human approval (with approver and note) and action='revoke' records a revocation; both re-report the gate afterwards. Use when the user asks whether an application may be submitted, for approval, or for the submission guardrail. Pass verdict ('match'/'no_match'/'needs_review') and checker_passed (true/false) from the pipeline's own outputs; leaving them out means unknown, and the gate denies.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["check", "approve", "revoke"], "description": "What to do: run the gate, record a human approval, or record a revocation"},
+                "app_id": {"type": "string", "description": "Application id, e.g. 'app:sample:101'"},
+                "approver": {"type": "string", "description": "Who approved/revoked (default 'human')"},
+                "note": {"type": "string", "description": "Optional note stored in the approval ledger"},
+                "verdict": {"type": "string", "enum": ["", "match", "no_match", "needs_review"], "description": "Scoring verdict from the pipeline; empty means unknown and the gate denies"},
+                "checker_passed": {"type": ["boolean", "null"], "description": "Whether the checker passed the draft; null means unknown and the gate denies"},
+            },
+            "required": ["app_id"],
         },
     },
 ]

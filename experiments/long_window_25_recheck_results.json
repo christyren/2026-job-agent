@@ -1,0 +1,68 @@
+{
+  "W20": {
+    "quotes": {
+      "Kafka": "MySQL, NoSQL, S3, Kafka",
+      "CI/CD": "DevOps: Linux, CI/CD, Docker",
+      "Docker": "Linux, CI/CD, Docker, CloudFormation",
+      "REST API": "distributed systems, REST APIs, microservices",
+      "Spark": "data pipelines using Spark, PySpark, Hadoop, APIs",
+      "Substrate": "between Substrate and Item Query",
+      "Java": "Programming: Java, C#, Python, JavaScript, TypeScript."
+    },
+    "quote_lengths": {
+      "Kafka": 23,
+      "CI/CD": 28,
+      "Docker": 36,
+      "REST API": 45,
+      "Spark": 49,
+      "Substrate": 32,
+      "Java": 54
+    },
+    "eval_quotes": {
+      "eval-m03 SQL": "Data and messaging: SQL Server, MySQL",
+      "eval-m04 ASP.NET Core": "Spring Boot, ASP.NET Core, AWS, Azure.",
+      "eval-m04 SQL": "Data and messaging: SQL Server, MySQL",
+      "eval-m05 microservices": "REST APIs, microservices, Spring Boot"
+    },
+    "eval_quote_lengths": {
+      "eval-m03 SQL": 37,
+      "eval-m04 ASP.NET Core": 38,
+      "eval-m04 SQL": 37,
+      "eval-m05 microservices": 37
+    }
+  },
+  "W25": {
+    "quotes": {
+      "Kafka": "MySQL, NoSQL, S3, Kafka",
+      "CI/CD": "DevOps: Linux, CI/CD, Docker",
+      "Docker": "DevOps: Linux, CI/CD, Docker, CloudFormation, CDK",
+      "REST API": "distributed systems, REST APIs, microservices",
+      "Spark": "data pipelines using Spark, PySpark, Hadoop, APIs",
+      "Substrate": "integration between Substrate and Item Query data",
+      "Java": "Programming: Java, C#, Python, JavaScript, TypeScript."
+    },
+    "quote_lengths": {
+      "Kafka": 23,
+      "CI/CD": 28,
+      "Docker": 49,
+      "REST API": 45,
+      "Spark": 49,
+      "Substrate": 49,
+      "Java": 54
+    },
+    "eval_quotes": {
+      "eval-m03 SQL": "Data and messaging: SQL Server, MySQL, NoSQL",
+      "eval-m04 ASP.NET Core": "Spring Boot, ASP.NET Core, AWS, Azure.",
+      "eval-m04 SQL": "Data and messaging: SQL Server, MySQL, NoSQL",
+      "eval-m05 microservices": "REST APIs, microservices, Spring Boot"
+    },
+    "eval_quote_lengths": {
+      "eval-m03 SQL": 44,
+      "eval-m04 ASP.NET Core": 38,
+      "eval-m04 SQL": 44,
+      "eval-m05 microservices": 37
+    }
+  },
+  "reproduces_iteration_23": true,
+  "mismatches_vs_iteration_23": {}
+}
