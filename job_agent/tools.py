@@ -333,6 +333,14 @@ def submission_gate(action: str = "check", app_id: str = "",
                          passed the draft AND the company is not paused
                          in long-term memory. Anything unverified
                          fails; the gate never guesses.
+    action='checklist' -> run the gate, then turn the verdict into a
+                         one-page checklist: allowed -> 5 verified
+                         items + 4 pending human items (job still
+                         open, salary/location, resume version, flip
+                         the status to applied afterwards); denied ->
+                         a fix list, one concrete action per failed
+                         check. Read-only: never writes the ledger,
+                         never changes a status, never submits.
     action='approve' -> record a human approval for app_id (append-only
                          ledger data/approvals.json), then report the
                          gate verdict. Approving alone never submits.
@@ -361,7 +369,11 @@ def submission_gate(action: str = "check", app_id: str = "",
     if action == "check":
         return guardrails.check_submission(
             app_id, verdict=verdict or None, checker_passed=checker_passed)
-    raise ValueError(f"unknown action: {action} (use 'check', 'approve' or 'revoke')")
+    if action == "checklist":
+        from . import submission_checklist
+        return submission_checklist.checklist_for(
+            app_id, verdict=verdict or None, checker_passed=checker_passed)
+    raise ValueError(f"unknown action: {action} (use 'check', 'checklist', 'approve' or 'revoke')")
 
 
 # Registry: name -> python function. The agent loop dispatches through this dict.
@@ -514,11 +526,11 @@ TOOL_SCHEMAS = [
     },
     {
         "name": "submission_gate",
-        "description": "The hard guardrail in front of submitting a job application (deterministic code, not a prompt): action='check' runs the gate for one application id and reports allowed=true only when ALL five checks pass — a human approval is recorded in the append-only ledger, the tracking status is materials_ready, the scoring verdict is 'match', the checker passed the draft, and the company is not paused in long-term memory; anything unverified fails, and the gate never submits anything itself (allowed means a human may submit it in their own browser). action='approve' records a human approval (with approver and note) and action='revoke' records a revocation; both re-report the gate afterwards. Use when the user asks whether an application may be submitted, for approval, or for the submission guardrail. Pass verdict ('match'/'no_match'/'needs_review') and checker_passed (true/false) from the pipeline's own outputs; leaving them out means unknown, and the gate denies.",
+        "description": "The hard guardrail in front of submitting a job application (deterministic code, not a prompt): action='check' runs the gate for one application id and reports allowed=true only when ALL five checks pass — a human approval is recorded in the append-only ledger, the tracking status is materials_ready, the scoring verdict is 'match', the checker passed the draft, and the company is not paused in long-term memory; anything unverified fails, and the gate never submits anything itself (allowed means a human may submit it in their own browser). action='checklist' runs the gate and turns the verdict into a one-page submission checklist: allowed -> 5 verified items plus 4 pending human items the reviewer must tick in their own browser (job still open, salary/location, resume version, flip the status to applied afterwards); denied -> a fix list with one concrete action per failed check. action='approve' records a human approval (with approver and note) and action='revoke' records a revocation; both re-report the gate afterwards. Use when the user asks whether an application may be submitted, for approval, for the submission guardrail, or for a submission checklist. Pass verdict ('match'/'no_match'/'needs_review') and checker_passed (true/false) from the pipeline's own outputs; leaving them out means unknown, and the gate denies.",
         "input_schema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["check", "approve", "revoke"], "description": "What to do: run the gate, record a human approval, or record a revocation"},
+                "action": {"type": "string", "enum": ["check", "checklist", "approve", "revoke"], "description": "What to do: run the gate, build the submission checklist, record a human approval, or record a revocation"},
                 "app_id": {"type": "string", "description": "Application id, e.g. 'app:sample:101'"},
                 "approver": {"type": "string", "description": "Who approved/revoked (default 'human')"},
                 "note": {"type": "string", "description": "Optional note stored in the approval ledger"},

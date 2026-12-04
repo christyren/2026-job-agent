@@ -31,6 +31,8 @@ def _mock_decide(user_text: str):
     numbers = [int(n) for n in re.findall(r"\d+", text)]
     if "批量评分" in user_text or "批量打分" in user_text or "batch scor" in text:
         return "score_jobs_batch", {"source": "eval"}
+    if "清单" in user_text or "checklist" in text or "待提交" in user_text:
+        return "submission_gate", {"action": "checklist", "app_id": "app:sample:101"}
     if "护栏" in user_text or "guardrail" in text or "gate" in text or "批准提交" in user_text or "能提交吗" in user_text or "可以提交" in user_text:
         return "submission_gate", {"action": "check", "app_id": "app:sample:101"}
     if "decision" in text or "决策" in user_text or "类型化" in user_text or "批量" in user_text:
