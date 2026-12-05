@@ -29,6 +29,8 @@ def _mock_decide(user_text: str):
     """
     text = user_text.lower()
     numbers = [int(n) for n in re.findall(r"\d+", text)]
+    if "晨报" in user_text or "简报" in user_text or "morning brief" in text or "daily brief" in text or "今天做什么" in user_text:
+        return "daily_brief", {}
     if "批量评分" in user_text or "批量打分" in user_text or "batch scor" in text:
         return "score_jobs_batch", {"source": "eval"}
     if "清单" in user_text or "checklist" in text or "待提交" in user_text:

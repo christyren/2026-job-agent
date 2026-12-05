@@ -376,6 +376,20 @@ def submission_gate(action: str = "check", app_id: str = "",
     raise ValueError(f"unknown action: {action} (use 'check', 'checklist', 'approve' or 'revoke')")
 
 
+def daily_brief() -> dict:
+    """Iteration 2026-12-05 tool: one printable morning brief.
+
+    Composes plan_today (milestone 6) + daily_summary (milestone 5) +
+    the submission readiness of every `materials_ready` application
+    (iterations 27-28) into a single dict. Read-only: it loads the
+    durable store once and writes nothing. Use when the user asks for
+    today's brief / morning brief / what to do today.
+    """
+    from .daily_brief import build_brief
+
+    return build_brief()
+
+
 # Registry: name -> python function. The agent loop dispatches through this dict.
 TOOL_FUNCTIONS = {
     "get_preferences": get_preferences,
@@ -391,6 +405,7 @@ TOOL_FUNCTIONS = {
     "draft_materials_checked": draft_materials_checked,
     "draft_materials_traced": draft_materials_traced,
     "submission_gate": submission_gate,
+    "daily_brief": daily_brief,
 }
 
 # Schemas in Anthropic Messages API format: name + description + input_schema (JSON Schema).
@@ -521,6 +536,15 @@ TOOL_SCHEMAS = [
             "properties": {
                 "source": {"type": "string", "enum": ["eval", "store"], "description": "Which jobs to batch-score: the labelled eval set, or the stored jobs"},
             },
+            "required": [],
+        },
+    },
+    {
+        "name": "daily_brief",
+        "description": "One printable morning brief for today: the ordered plan (typed decisions), the progress summary (counts by status, needs_review, stale applications, in-interview list, one-line cost accounting), and the submission readiness of every application whose status is materials_ready (ready -> 5 verified + 4 pending human items; not ready -> a fix list). It composes the existing plan, summary, gate and checklist tools; it adds no new logic and never writes anything — read-only. Use when the user asks for today's brief, the morning brief, or what to do today.",
+        "input_schema": {
+            "type": "object",
+            "properties": {},
             "required": [],
         },
     },
