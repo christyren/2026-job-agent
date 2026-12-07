@@ -115,6 +115,19 @@ class ResultCache:
     def __len__(self) -> int:
         return len(self._entries)
 
+    def clear(self) -> int:
+        """Manual invalidation: drop every entry, keep the counters.
+
+        Returns how many entries were dropped. This is the escape hatch
+        for "the JD changed and I cannot wait for TTL" -- the one
+        invalidation mechanism iteration 30 deliberately left out.
+        Counters stay: the history of hits/misses is still the record
+        of what the cache did, even after the entries are gone.
+        """
+        dropped = len(self._entries)
+        self._entries.clear()
+        return dropped
+
     def stats(self) -> dict:
         total = self.hits + self.misses
         return {
@@ -163,6 +176,43 @@ def format_cache_stats(stats: dict) -> str:
             f"未命中 {stats['misses']} 次，命中率 {stats['hit_rate']:.1%}，"
             f"淘汰 {stats['evictions']} 条、过期 {stats['expired']} 条，"
             f"省下约 {stats['calls_saved']} 次评分调用（约 ${stats['est_usd_saved']:.4f}）")
+
+
+# --- Shared cache: the cache must outlive one tool call -------------------
+# Iteration 30 built ResultCache but left it as a standalone wrapper:
+# whoever called cached_score_job had to bring their own cache instance.
+# If the tool creates a FRESH ResultCache on every call, the hit rate
+# is 0% forever -- every call starts empty. So the tool layer owns ONE
+# module-level instance and reuses it across calls. That is the whole
+# point of this iteration: wiring, not a new cache.
+#
+# In production this would be a process-level cache or a shared store
+# (Redis / Memcached) so every worker sees the same entries. The shape
+# is identical: one shared instance, created once, reused everywhere.
+# The cache is still in-memory only (milestone-5 rule unchanged):
+# restarting the process empties it, and durable truth stays in files.
+_SHARED_CACHE: ResultCache | None = None
+
+
+def get_shared_cache() -> ResultCache:
+    """The one cache instance the tools share. Created lazily, once."""
+    global _SHARED_CACHE
+    if _SHARED_CACHE is None:
+        _SHARED_CACHE = ResultCache()
+    return _SHARED_CACHE
+
+
+def reset_shared_cache(capacity: int = DEFAULT_CAPACITY,
+                       ttl_seconds: float = DEFAULT_TTL_SECONDS) -> ResultCache:
+    """Replace the shared cache with a fresh empty one (tests + restarts).
+
+    Deliberately a separate, explicit function: silently recreating the
+    cache inside a tool call would hide the "who owns the lifetime"
+    question this iteration is about.
+    """
+    global _SHARED_CACHE
+    _SHARED_CACHE = ResultCache(capacity=capacity, ttl_seconds=ttl_seconds)
+    return _SHARED_CACHE
 
 
 def demo() -> None:

@@ -85,6 +85,13 @@ def score_jobs(source: str = "eval") -> dict:
     source='store' -> score the jobs already in data/jobs.json. Those records
                       have no JD text / salary, so most will honestly land in
                       needs_review — that is the threshold working, not a bug.
+    Iteration 31: the 'store' path scores THROUGH the shared cache
+    (cache.get_shared_cache): the second run over the same store returns
+    the stored verdicts, each row carries cached=True/False, and the
+    reply carries a "cache" stats block (hits / misses / hit rate /
+    est. dollars saved). The 'eval' path deliberately does NOT use the
+    cache: an eval must measure the scorer, not the cache — a stale
+    cached verdict could fake a 10/10 after the scorer changed.
     Nothing here ever submits an application; needs_review means a human decides.
     """
     from collections import Counter
@@ -105,14 +112,53 @@ def score_jobs(source: str = "eval") -> dict:
             "verdicts": dict(Counter(r["got"] for r in report["rows"])),
         }
     if source == "store":
-        rows = [
-            {"id": j.get("id"), "company": j.get("company"),
-             **score_job(j, prefs).to_dict()}
-            for j in load_store()
-        ]
+        from .cache import cached_score_job, get_shared_cache
+        from .scoring import heuristic_scorer
+
+        cache = get_shared_cache()
+        rows = []
+        for j in load_store():
+            result, was_cached = cached_score_job(
+                j, prefs, heuristic_scorer, cache)
+            rows.append({"id": j.get("id"), "company": j.get("company"),
+                         "cached": was_cached, **result.to_dict()})
         return {"source": "store", "scored": len(rows),
-                "verdicts": dict(Counter(r["verdict"] for r in rows)), "rows": rows}
+                "verdicts": dict(Counter(r["verdict"] for r in rows)),
+                "cached": sum(1 for r in rows if r["cached"]),
+                "cache": cache.stats(), "rows": rows}
     raise ValueError(f"unknown source: {source} (use 'eval' or 'store')")
+
+
+def cache_stats(action: str = "stats") -> dict:
+    """Iteration 31 tool: look at (or clear) the shared scoring cache.
+
+    action='stats' -> read-only: size / capacity / hits / misses /
+                     hit rate / evictions / expired / est. dollars saved,
+                     plus the one-line Chinese summary. This is the
+                     observability half of iteration 30: a cache you
+                     cannot see is a cache you cannot trust.
+    action='clear' -> manual invalidation: drop every cached verdict
+                     (returns how many), counters kept. Use it when a
+                     JD changed and you cannot wait for the 7-day TTL.
+                     Clearing never touches durable files — the cache
+                     is in-memory only, so this only drops answers,
+                     never truth.
+    """
+    from .cache import format_cache_stats, get_shared_cache
+
+    cache = get_shared_cache()
+    if action == "stats":
+        stats = cache.stats()
+        return {"action": "stats", "cache": stats,
+                "summary": format_cache_stats(stats)}
+    if action == "clear":
+        dropped = cache.clear()
+        stats = cache.stats()
+        return {"action": "clear", "dropped": dropped, "cache": stats,
+                "summary": f"已清空缓存：丢弃 {dropped} 条，"
+                           f"命中率历史仍保留（命中 {stats['hits']} / "
+                           f"未命中 {stats['misses']}）"}
+    raise ValueError(f"unknown action: {action} (use 'stats' or 'clear')")
 
 
 def draft_materials(source: str = "eval", case_id: str = "",
@@ -406,6 +452,7 @@ TOOL_FUNCTIONS = {
     "draft_materials_traced": draft_materials_traced,
     "submission_gate": submission_gate,
     "daily_brief": daily_brief,
+    "cache_stats": cache_stats,
 }
 
 # Schemas in Anthropic Messages API format: name + description + input_schema (JSON Schema).
@@ -545,6 +592,17 @@ TOOL_SCHEMAS = [
         "input_schema": {
             "type": "object",
             "properties": {},
+            "required": [],
+        },
+    },
+    {
+        "name": "cache_stats",
+        "description": "Look at the shared scoring cache (iteration 30-31): action='stats' returns size, hits, misses, hit rate, evictions, expired entries and estimated dollars saved, plus a one-line Chinese summary. action='clear' manually invalidates it — drops every cached verdict (returns how many) when a job description changed and you cannot wait for the 7-day TTL; counters are kept. Read-only except for the explicit clear; clearing never touches durable files because the cache is in-memory only. Use when the user asks about the cache, hit rate, or savings.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["stats", "clear"], "description": "Show cache stats, or clear all cached verdicts"},
+            },
             "required": [],
         },
     },

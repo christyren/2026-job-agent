@@ -30,5 +30,13 @@ print(cache.stats())        # hits / misses / hit_rate / evictions / expired
 - **没有主动失效**：目前唯一的失效机制就是 TTL。JD 在一周内改了，旧结论会活到过期为止——这个代价写在这里，不藏起来。
 - **命中率是唯一验收指标**：命中率 0% 的缓存纯属负担；演示里 20% 只是因为演示只有 5 次调用、样本太小。
 
+## 迭代 31（2026-12-07）：接进工具层
+- 迭代 30 只做了独立的 `ResultCache` + `cached_score_job`，还没进 agent loop。**接线**就是这一步：`tools.score_jobs(source='store')` 现在走共享缓存打分，每行带 `cached: true/false`，返回里带 `cache` 统计块；新工具 `cache_stats` 只读看账本（`action='clear'` 可手动清空）。
+- **共享缓存（shared cache）**：工具层在 `cache.py` 里只持有一个模块级实例 `get_shared_cache()`。如果每次调用都 `ResultCache()` 一个新的，命中率永远是 0%——缓存必须活得比一次调用久。生产里这对应进程级缓存或 Redis，形状一样：创建一次、到处复用。
+- **eval 故意不走缓存**：`score_jobs('eval')` 测的是评分器本身，不是缓存。eval 走缓存的话，评分器改了、旧结论还在，10/10 可能是假的。
+- **手动失效补上了**：`ResultCache.clear()` 丢弃全部条目、计数保留。JD 改了等不及 7 天 TTL 时用它。清空只丢答案、不碰 durable 文件。
+- **语义缓存（下一步的路，不做）**：今天的键是精确指纹——JD 改一个字就是新岗位、重新算。真实产品里还有「意思一样就算命中」的语义缓存（embedding 比相似度），代价是可能把「差不多」的问题当成「同一个」来回答，阈值调不好会答错。见参考 2。
+
 ## 参考
 - LangChain 官方文档：LLM Caching（把模型调用结果按 prompt 缓存，同一招换了个名字）：https://python.langchain.com/docs/how_to/chat_model_caching/
+- Semantic Caching for LLM Applications: How I Cut Our API Bill by 60%（kkit.dev）：精确缓存 vs 语义缓存、相似度阈值怎么调（太高没命中、太低答错）、失效的三条触发条件（知识库变了 / 模型换了 / 时间敏感信息过期）：https://kkit.dev/blog/semantic-caching-llm-applications
