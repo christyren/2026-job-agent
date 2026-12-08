@@ -96,14 +96,16 @@ class TestCacheKey(unittest.TestCase):
         k1 = cache_key_for_job(_job("sample:101"), "heuristic-v1")
         k2 = cache_key_for_job(_job("sample:101"), "llm-v2")
         self.assertNotEqual(k1, k2)
-        self.assertTrue(k1.endswith("heuristic-v1"))
+        # Key shape (iteration 32): {job_id}|{scorer_version}|{desc_hash}
+        self.assertIn("|heuristic-v1|", k1)
 
     def test_job_without_id_falls_back_to_fingerprint(self):
         job = {"company": "ExampleCloud", "title": "Backend Engineer",
                "location": "Seattle, WA", "url": "https://example.com/jobs/101"}
         key = cache_key_for_job(job)
         self.assertTrue(key.startswith("unknown:sha1:"))
-        self.assertTrue(key.endswith(DEFAULT_SCORER_VERSION))
+        self.assertIn(f"|{DEFAULT_SCORER_VERSION}|", key)
+        self.assertTrue(key.endswith("|nodesc"))  # no description on record
 
 
 class TestCachedScoreJob(unittest.TestCase):

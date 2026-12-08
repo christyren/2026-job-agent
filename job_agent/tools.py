@@ -112,7 +112,7 @@ def score_jobs(source: str = "eval") -> dict:
             "verdicts": dict(Counter(r["got"] for r in report["rows"])),
         }
     if source == "store":
-        from .cache import cached_score_job, get_shared_cache
+        from .cache import cached_score_job, get_shared_cache, persist_shared_cache
         from .scoring import heuristic_scorer
 
         cache = get_shared_cache()
@@ -122,6 +122,9 @@ def score_jobs(source: str = "eval") -> dict:
                 j, prefs, heuristic_scorer, cache)
             rows.append({"id": j.get("id"), "company": j.get("company"),
                          "cached": was_cached, **result.to_dict()})
+        # Iteration 32 write-through: verdicts computed in this process
+        # are still hits in the next one (data/cache.json, atomic save).
+        persist_shared_cache()
         return {"source": "store", "scored": len(rows),
                 "verdicts": dict(Counter(r["verdict"] for r in rows)),
                 "cached": sum(1 for r in rows if r["cached"]),
@@ -140,11 +143,16 @@ def cache_stats(action: str = "stats") -> dict:
     action='clear' -> manual invalidation: drop every cached verdict
                      (returns how many), counters kept. Use it when a
                      JD changed and you cannot wait for the 7-day TTL.
-                     Clearing never touches durable files — the cache
-                     is in-memory only, so this only drops answers,
-                     never truth.
+                     Iteration 32: clearing also deletes the persisted
+                     file (data/cache.json) -- leaving the file would
+                     resurrect every entry on the next process start,
+                     so memory and disk are cleared together. Clearing
+                     never touches durable truth (applications / memory
+                     / approvals): the cache file is derived data and
+                     rebuilds itself from scratch.
     """
-    from .cache import format_cache_stats, get_shared_cache
+    from .cache import (delete_persisted_cache, format_cache_stats,
+                        get_shared_cache)
 
     cache = get_shared_cache()
     if action == "stats":
@@ -153,9 +161,12 @@ def cache_stats(action: str = "stats") -> dict:
                 "summary": format_cache_stats(stats)}
     if action == "clear":
         dropped = cache.clear()
+        file_deleted = delete_persisted_cache()
         stats = cache.stats()
-        return {"action": "clear", "dropped": dropped, "cache": stats,
-                "summary": f"已清空缓存：丢弃 {dropped} 条，"
+        return {"action": "clear", "dropped": dropped,
+                "file_deleted": file_deleted, "cache": stats,
+                "summary": f"已清空缓存：丢弃 {dropped} 条"
+                           f"{'，落盘文件已一并删除' if file_deleted else '（无落盘文件）'}，"
                            f"命中率历史仍保留（命中 {stats['hits']} / "
                            f"未命中 {stats['misses']}）"}
     raise ValueError(f"unknown action: {action} (use 'stats' or 'clear')")
@@ -597,7 +608,7 @@ TOOL_SCHEMAS = [
     },
     {
         "name": "cache_stats",
-        "description": "Look at the shared scoring cache (iteration 30-31): action='stats' returns size, hits, misses, hit rate, evictions, expired entries and estimated dollars saved, plus a one-line Chinese summary. action='clear' manually invalidates it — drops every cached verdict (returns how many) when a job description changed and you cannot wait for the 7-day TTL; counters are kept. Read-only except for the explicit clear; clearing never touches durable files because the cache is in-memory only. Use when the user asks about the cache, hit rate, or savings.",
+        "description": "Look at the shared scoring cache (iteration 30-32): action='stats' returns size, hits, misses, hit rate, evictions, expired entries and estimated dollars saved, plus a one-line Chinese summary. action='clear' manually invalidates it — drops every cached verdict (returns how many) and deletes the persisted cache file (data/cache.json) so entries cannot resurrect on the next process start; counters are kept. The cache persists across restarts (write-through to data/cache.json), but the file is derived data — deleting it only loses already-saved scoring calls, never truth. Use when the user asks about the cache, hit rate, or savings.",
         "input_schema": {
             "type": "object",
             "properties": {

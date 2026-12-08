@@ -39,23 +39,51 @@ Concepts for today:
   changes mid-week, the stale verdict survives until TTL -- that trade-off
   is written down here, not hidden.
 
-The cache is in-memory only (no file, no persistence): it is a
-performance layer, not durable state. Restart the process and it starts
-empty -- exactly like the milestone-5 rule that only durable files
-(applications / memory / approvals) are truth.
+Iteration 32 (2026-12-08) -- the cache survives a restart (durable cache):
+  * write-through persistence: after a scoring pass the shared cache is
+    saved to data/cache.json; the next process loads it back instead of
+    starting empty. Counters (hits/misses) stay in-memory -- they are
+    session statistics, not truth.
+  * atomic write: save to a temp file in the SAME directory, fsync, then
+    os.replace() it into place. A crash mid-save leaves the old file or
+    the new file, never a half-written one. (Same rule as milestone 5's
+    durable files, applied to a cache.)
+  * defensive load: a missing file means "empty cache", not an error; a
+    corrupt file or a malformed entry is skipped and counted, never a
+    crash; entries already past TTL are dropped at load time.
+  * the cache file is DERIVED data, not truth: deleting it loses nothing
+    but money already saved (every verdict can be recomputed). That is
+    why it is git-ignored while applications.json / agent_memory.json
+    are committed -- milestone 5's rule "only files are truth" is about
+    data you cannot rebuild; a cache you CAN rebuild is not truth.
+  * content-hash key fix (answers the 2026-12-07 review question "the JD
+    changed by one word -- what happens?"): iteration 30's key was
+    {job_id}|{scorer_version}, and the job fingerprint does NOT cover
+    the JD text. A JD edit was invisible to the cache -- the old verdict
+    was served until TTL. From now on the key also carries a short sha1
+    of the normalized description, so any JD edit is a new key and the
+    job is re-scored. No description on the record -> "nodesc".
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from pathlib import Path
 
 from job_agent.jobs import job_fingerprint
-from job_agent.scoring import score_job
+from job_agent.scoring import score_job, validate_match_result
 
 DEFAULT_CAPACITY = 100
 DEFAULT_TTL_SECONDS = 7 * 24 * 3600  # one week: JDs change, cache must not outlive them
 DEFAULT_SCORER_VERSION = "heuristic-v1"
+
+# Where the shared cache persists. Derived data (rebuildable) -> git-ignored.
+DEFAULT_CACHE_PATH = Path(__file__).resolve().parent.parent / "data" / "cache.json"
+CACHE_FILE_FORMAT = "job-agent-cache/v1"
 
 # Milestone-1 example pricing (3000 in / 500 out tokens at $2 / $10 per M):
 # one scoring call ≈ $0.011. Used ONLY for the demo's savings estimate.
@@ -87,6 +115,114 @@ class ResultCache:
         self.misses = 0
         self.evictions = 0
         self.expired = 0
+        # Report of the last load() (empty dict when nothing was loaded yet).
+        self.last_load_report: dict = {}
+
+    # --- persistence (iteration 32): the cache survives a restart --------
+    def save(self, path: str | Path = DEFAULT_CACHE_PATH) -> Path:
+        """Write the whole cache to disk, atomically.
+
+        Temp file in the SAME directory (same filesystem, so the rename
+        is atomic) -> fsync -> os.replace() into place. A reader always
+        sees the old complete file or the new complete file, never a
+        half-written one; a crash mid-save leaves the old file intact.
+        Counters are NOT saved: hits/misses describe this process's
+        session, and the file is derived data, not truth.
+        """
+        path = Path(path)
+        entries = []
+        for key, entry in self._entries.items():
+            if not hasattr(entry.value, "to_dict"):
+                raise TypeError(
+                    "only MatchResult values can persist; "
+                    f"entry {key!r} holds {type(entry.value).__name__}")
+            entries.append({"key": key, "value": entry.value.to_dict(),
+                            "stored_at": entry.stored_at})
+        payload = {
+            "format": CACHE_FILE_FORMAT,
+            "capacity": self.capacity,
+            "ttl_seconds": self.ttl_seconds,
+            "saved_at": time.time(),
+            "entries": entries,
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)  # the atomic commit point
+        return path
+
+    @classmethod
+    def load(cls, path: str | Path = DEFAULT_CACHE_PATH,
+             capacity: int | None = None, ttl_seconds: float | None = None,
+             now: float | None = None):
+        """Rebuild a cache from disk. Returns (cache, report).
+
+        Defensive by design -- a cache file is derived data, so a bad
+        file must never take the program down:
+        * missing file -> empty cache, report {"loaded": 0, ...}
+        * corrupt JSON / wrong format -> empty cache, error recorded
+        * malformed entry (fails validate_match_result) -> skipped,
+          counted in dropped_invalid, the good entries still load
+        * entry already past TTL -> dropped at load, counted expired
+        * more entries than capacity -> oldest (LRU front) dropped
+        Capacity/TTL come from the file's metadata unless the caller
+        overrides them. LRU order is preserved: entries are stored as
+        a list, front = least recently used, same as in memory.
+        """
+        path = Path(path)
+        now = time.time() if now is None else now
+        report = {"path": str(path), "loaded": 0, "dropped_expired": 0,
+                  "dropped_invalid": 0, "errors": []}
+        try:
+            with open(path, encoding="utf-8") as f:
+                payload = json.load(f)
+        except FileNotFoundError:
+            cache = cls(capacity=capacity or DEFAULT_CAPACITY,
+                        ttl_seconds=DEFAULT_TTL_SECONDS if ttl_seconds is None
+                        else ttl_seconds)
+            cache.last_load_report = report
+            return cache, report
+        except (OSError, json.JSONDecodeError) as exc:
+            report["errors"].append(f"{type(exc).__name__}: {exc}")
+            cache = cls(capacity=capacity or DEFAULT_CAPACITY,
+                        ttl_seconds=DEFAULT_TTL_SECONDS if ttl_seconds is None
+                        else ttl_seconds)
+            cache.last_load_report = report
+            return cache, report
+        if not isinstance(payload, dict) or payload.get("format") != CACHE_FILE_FORMAT:
+            report["errors"].append(
+                f"unexpected format: {payload.get('format') if isinstance(payload, dict) else type(payload).__name__}")
+            cache = cls(capacity=capacity or DEFAULT_CAPACITY,
+                        ttl_seconds=DEFAULT_TTL_SECONDS if ttl_seconds is None
+                        else ttl_seconds)
+            cache.last_load_report = report
+            return cache, report
+        cap = capacity if capacity is not None else payload.get("capacity") or DEFAULT_CAPACITY
+        ttl = ttl_seconds if ttl_seconds is not None else payload.get("ttl_seconds") or DEFAULT_TTL_SECONDS
+        cache = cls(capacity=cap, ttl_seconds=ttl)
+        for raw in payload.get("entries") or []:
+            try:
+                key = raw["key"]
+                value = validate_match_result(raw["value"])  # strict, reuse milestone 3
+                stored_at = float(raw["stored_at"])
+            except (KeyError, TypeError, ValueError) as exc:
+                report["dropped_invalid"] += 1
+                report["errors"].append(f"bad entry skipped: {exc}")
+                continue
+            if now - stored_at > ttl:
+                report["dropped_expired"] += 1
+                cache.expired += 1
+                continue
+            cache._entries[key] = _Entry(value=value, stored_at=stored_at)
+            report["loaded"] += 1
+        while len(cache._entries) > cache.capacity:  # file held more than capacity
+            cache._entries.popitem(last=False)
+            cache.evictions += 1
+        cache.last_load_report = report
+        return cache, report
 
     def get(self, key: str, now: float | None = None):
         entry = self._entries.get(key, _MISSING)
@@ -143,14 +279,35 @@ class ResultCache:
         }
 
 
+def _description_hash(job: dict) -> str:
+    """Short sha1 of the normalized JD text (iteration 32).
+
+    Whitespace is collapsed first, so re-wrapping the same JD does not
+    bust the cache -- but changing one word does. No description on the
+    record (e.g. the stored jobs from milestone 2) -> "nodesc".
+    """
+    desc = " ".join(str(job.get("description") or "").split())
+    if not desc:
+        return "nodesc"
+    return "sha1:" + hashlib.sha1(desc.encode("utf-8")).hexdigest()[:12]
+
+
 def cache_key_for_job(job: dict, scorer_version: str = DEFAULT_SCORER_VERSION) -> str:
-    """Cache key = stable job id + scorer version. A changed scorer
-    version busts every old entry on purpose."""
+    """Cache key = stable job id + scorer version + JD content hash.
+
+    A changed scorer version busts every old entry on purpose, and
+    (iteration 32) a changed JD does too: the milestone-2 fingerprint
+    covers company/title/location/url but NOT the description, so
+    without the hash a one-word JD edit was invisible to the cache and
+    the stale verdict was served until TTL. Now it is a new key and the
+    job is re-scored -- the cache key is a promise that "same key means
+    same input", and the JD is part of the input.
+    """
     job_id = job.get("id") or job_fingerprint(
         job.get("source", "unknown"), job.get("external_id", ""),
         job.get("company", ""), job.get("title", ""),
         job.get("location", ""), job.get("url", ""))
-    return f"{job_id}|{scorer_version}"
+    return f"{job_id}|{scorer_version}|{_description_hash(job)}"
 
 
 def cached_score_job(job: dict, prefs: dict, scorer, cache: ResultCache,
@@ -189,17 +346,70 @@ def format_cache_stats(stats: dict) -> str:
 # In production this would be a process-level cache or a shared store
 # (Redis / Memcached) so every worker sees the same entries. The shape
 # is identical: one shared instance, created once, reused everywhere.
-# The cache is still in-memory only (milestone-5 rule unchanged):
-# restarting the process empties it, and durable truth stays in files.
+#
+# Iteration 32: the shared cache now PERSISTS. The first creation loads
+# data/cache.json if it exists (a missing or corrupt file just means
+# "start empty" -- see ResultCache.load), and score_jobs('store')
+# writes it back after each scoring pass (write-through). Restart the
+# process and yesterday's verdicts are still there; delete the file and
+# the cache rebuilds itself from scratch -- it is derived data, not
+# truth, so losing it costs only the money already saved.
 _SHARED_CACHE: ResultCache | None = None
 
 
-def get_shared_cache() -> ResultCache:
-    """The one cache instance the tools share. Created lazily, once."""
+def get_shared_cache(path: str | Path | None = None) -> ResultCache:
+    """The one cache instance the tools share. Created lazily, once --
+    and on first creation it loads the persisted file if there is one.
+
+    Pass an explicit path in tests to keep them off the real data file.
+    reset_shared_cache() still builds a fresh empty cache and never
+    touches disk: tests must be able to start from a known-empty state.
+    """
     global _SHARED_CACHE
     if _SHARED_CACHE is None:
-        _SHARED_CACHE = ResultCache()
+        cache_path = Path(path) if path is not None else DEFAULT_CACHE_PATH
+        _SHARED_CACHE, _report = ResultCache.load(cache_path)
     return _SHARED_CACHE
+
+
+def reload_shared_cache(path: str | Path | None = None) -> ResultCache:
+    """Simulate a process restart: drop the in-memory shared instance so
+    the next get_shared_cache() re-loads it from the persisted file.
+
+    Different from reset_shared_cache() on purpose: reset means "start
+    from a known-empty state" (tests), reload means "forget memory and
+    trust the file again" (restarts, or another process updated the
+    file). If the file is missing or corrupt, the reload just starts
+    empty -- see ResultCache.load.
+    """
+    global _SHARED_CACHE
+    _SHARED_CACHE = None
+    return get_shared_cache(path=path)
+
+
+def persist_shared_cache(path: str | Path | None = None) -> Path:
+    """Write-through: save the shared cache to disk (atomic, see save).
+
+    Called by score_jobs('store') after a scoring pass, so a verdict
+    computed in this process is still a hit in the next one.
+    """
+    cache = get_shared_cache()
+    return cache.save(Path(path) if path is not None else DEFAULT_CACHE_PATH)
+
+
+def delete_persisted_cache(path: str | Path | None = None) -> bool:
+    """Delete the persisted cache file. Returns True if one existed.
+
+    Used by cache_stats(action='clear'): clearing memory but leaving
+    the file would resurrect every entry on the next process start --
+    the file and the memory must be cleared together, or "clear" lies.
+    """
+    cache_path = Path(path) if path is not None else DEFAULT_CACHE_PATH
+    try:
+        cache_path.unlink()
+        return True
+    except FileNotFoundError:
+        return False
 
 
 def reset_shared_cache(capacity: int = DEFAULT_CAPACITY,
@@ -254,6 +464,20 @@ def demo() -> None:
           f"因为它最久没被碰过")
     print("── 4. 账本 ──")
     print("  " + format_cache_stats(cache.stats()))
+    print("── 5. 落盘：重启后结论还在；JD 改一个字，重新评分 ──")
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "cache.json"
+        cache.save(path)
+        reloaded, report = ResultCache.load(path, now=t0 + 64)
+        r4, hit4 = cached_score_job(jobs[1], prefs, counting_scorer, reloaded, now=t0 + 64)
+        print(f"  存盘再读回：载入 {report['loaded']} 条，DataFlow 那条 cached={hit4} "
+              f"（评分器仍是 {calls['n']} 次调用，没重算）")
+        edited = dict(jobs[1], description="Python Kafka plus Flink")
+        r5, hit5 = cached_score_job(edited, prefs, counting_scorer, reloaded, now=t0 + 65)
+        print(f"  JD 改几个字：cached={hit5}，评分器调用变成 {calls['n']} 次"
+              f"——描述变了就是新键，旧结论不背新 JD 的锅")
+        print(f"  缓存文件 {path.name}：删了它只丢省下的钱，结论随时能重算")
 
 
 if __name__ == "__main__":
