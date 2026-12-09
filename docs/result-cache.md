@@ -45,6 +45,14 @@ print(cache.stats())        # hits / misses / hit_rate / evictions / expired
 - **接线**：`score_jobs('store')` 打完分后把共享缓存写回 `data/cache.json`（write-through）；下次进程启动，`get_shared_cache()` 第一次创建时自动读盘。`reload_shared_cache()` 是「模拟重启 / 忘掉内存、重新信文件」的显式操作；`cache_stats(action='clear')` 现在内存和文件一起清——只清内存不清文件，下次启动旧结论会复活，那「清空」就是在撒谎。
 - **计数器不落盘**：hits/misses 是「这个进程会话」的统计，不是真相；文件里只存条目 + `stored_at` + 容量/TTL 元数据。
 
+## 迭代 33（2026-12-09）：缓存键补全（Cache-Key Completeness）
+
+- **昨天练习的答案，写成代码了**：12/08 练习②问「薪资改高了，命中缓存还是重新评分？」——答案是：迭代 32 的键只看 JD 描述，薪资变了键不变，旧结论会把旧薪资的判断端上桌。今天把洞补上：键现在哈希的是**评分函数读到的全部输入的规范化快照**（`scoring_inputs_snapshot`）——岗位的公司/标题/地点/链接/描述/薪资/年限/role_type，加上偏好里评分真正读的六个字段（排除公司、排除岗位类型、最高年限、最低薪资、技能、偏好地点）。薪资 $180k→$140k 现在是新键，重新评分，硬规则（低于 $150k 下限）直接判 no_match——而且这次重评是免费的：硬规则在调评分器之前就决定了，LLM 一次都没调。
+- **只进「会改变结论」的输入**：偏好里评分器不读的字段（deprioritize_companies、target_roles、needs_sponsorship、other_locations_ok）故意不进快照——改了它们不触发重评，否则每次无害的偏好编辑都要为全部结论重新付费。**欠失效（under-invalidation）端上过期的错误答案；过失效（over-invalidation）浪费钱重算相同的东西。快照就是这两者之间的精确边界**——它不是「把整个岗位 dict 哈希了」，而是照着 `scoring.py` 一行行数出来「评分到底读了什么」。
+- **先规范化，再哈希**：字符串先小写 + 合并空白（"DataFlow" 与 "dataflow" 是同一输入、重排版的 JD 是同一输入）、列表先排序（技能换个顺序是同一输入）、整数 float 当 int（180000.0 == 180000）。没有规范化，表面改动会白白打爆缓存——和上面的洞正好是反方向的失败。
+- **旧条目无害**：迭代 32 的键形状一样（三段），但只哈希了描述，所以旧条目永远匹配不上新键——它们照常载入、静静躺着、7 天 TTL 一到过期。不写迁移代码：它们是派生数据，丢了只丢已经省下的钱，TTL 会收拾干净。
+- **demo 顺手修了一个旧 bug**：demo 里的 prefs 写的是 `min_base_salary_usd`，而 `hard_filter` 读的是 `min_base_usd`——薪资下限在 demo 里从没生效过（$140k 也拦不住）。已改成正确的键名；这是「字段名差一个词、测试还全绿」的典型教训：demo 的 prefs 是手写的，没走 `preferences.json`，所以没人发现。
+
 ## 参考
 - 文章：Atomic File Writes in Scripts: The Tempfile, fsync, Rename Pattern（bigiron.cc）——临时文件 + fsync + rename 三步、为什么临时文件必须和目标在同一目录（跨文件系统 rename 不原子）、close() 不等于落盘：https://www.bigiron.cc/guides/atomic-file-writes-in-scripts-tempfile-rename-fsync
 - LangChain 官方文档：LLM Caching（把模型调用结果按 prompt 缓存，同一招换了个名字）：https://python.langchain.com/docs/how_to/chat_model_caching/

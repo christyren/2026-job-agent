@@ -93,10 +93,10 @@ class TestCacheKey(unittest.TestCase):
                          cache_key_for_job(_job("sample:101")))
 
     def test_scorer_version_busts_old_entries(self):
-        k1 = cache_key_for_job(_job("sample:101"), "heuristic-v1")
-        k2 = cache_key_for_job(_job("sample:101"), "llm-v2")
+        k1 = cache_key_for_job(_job("sample:101"), scorer_version="heuristic-v1")
+        k2 = cache_key_for_job(_job("sample:101"), scorer_version="llm-v2")
         self.assertNotEqual(k1, k2)
-        # Key shape (iteration 32): {job_id}|{scorer_version}|{desc_hash}
+        # Key shape (iteration 33): {job_id}|{scorer_version}|{inputs_hash}
         self.assertIn("|heuristic-v1|", k1)
 
     def test_job_without_id_falls_back_to_fingerprint(self):
@@ -105,7 +105,9 @@ class TestCacheKey(unittest.TestCase):
         key = cache_key_for_job(job)
         self.assertTrue(key.startswith("unknown:sha1:"))
         self.assertIn(f"|{DEFAULT_SCORER_VERSION}|", key)
-        self.assertTrue(key.endswith("|nodesc"))  # no description on record
+        # No description on the record: the inputs hash still covers the
+        # (empty) description, so the key is stable -- it just no longer
+        # carries a literal "nodesc" marker (iteration 33 snapshot).
 
 
 class TestCachedScoreJob(unittest.TestCase):

@@ -63,6 +63,38 @@ Iteration 32 (2026-12-08) -- the cache survives a restart (durable cache):
     was served until TTL. From now on the key also carries a short sha1
     of the normalized description, so any JD edit is a new key and the
     job is re-scored. No description on the record -> "nodesc".
+
+Iteration 33 (2026-12-09) -- the key must cover EVERY input of the
+cached function (cache-key completeness):
+  * The 2026-12-08 exercise left a hole: the key carried the JD
+    description hash but NOT the salary, years, role_type, or the
+    preferences. Change a salary from $180k to $140k (below the floor)
+    and the key did not move -- the old verdict was served until TTL.
+    The fix: the key now hashes a canonical snapshot of everything
+    score_job(job, prefs) actually reads -- every job field the
+    hard rules and the scorer touch, plus exactly the prefs fields
+    they read. Same snapshot = same input = same verdict, guaranteed;
+    any input change = a new key = a re-score.
+  * Only the inputs that CHANGE the output go in. Preferences fields
+    the scorer never reads (deprioritize_companies, target_roles,
+    needs_sponsorship, other_locations_ok) are deliberately LEFT OUT:
+    changing them must NOT bust the cache, or every harmless prefs
+    edit would re-pay for every verdict. Under-invalidation serves
+    stale answers; over-invalidation wastes money. The snapshot is
+    the exact boundary between the two -- which is why it is built
+    by listing the fields score_job() reads, not by hashing the
+    whole job dict.
+  * Canonicalization first: strings are lowercased and whitespace-
+    collapsed (a re-wrapped JD or "DataFlow" vs "dataflow" is the
+    same input), lists are sorted (skills in a different order is
+    the same input), integral floats become ints (180000.0 == 180000).
+    Without canonicalization, cosmetic edits would bust the cache
+    for nothing -- the opposite failure from the hole above.
+  * Old entries are harmless: iteration-32 keys had the same three-
+    segment shape but hashed only the description, so they simply
+    never match a new key. They load, sit unused, and expire by TTL.
+    (They are derived data -- losing them costs only money already
+    saved -- so no migration is written; TTL does the cleanup.)
 """
 from __future__ import annotations
 
@@ -279,35 +311,100 @@ class ResultCache:
         }
 
 
-def _description_hash(job: dict) -> str:
-    """Short sha1 of the normalized JD text (iteration 32).
+def _norm_text(value) -> str:
+    """Canonical string: lowercase + whitespace collapsed + stripped.
 
-    Whitespace is collapsed first, so re-wrapping the same JD does not
-    bust the cache -- but changing one word does. No description on the
-    record (e.g. the stored jobs from milestone 2) -> "nodesc".
+    "DataFlow" and "dataflow" are the same input; a re-wrapped JD is
+    the same input. Without this, cosmetic edits would bust the cache
+    for nothing -- the opposite failure from the hole iteration 33
+    fixes (real changes the key could not see).
     """
-    desc = " ".join(str(job.get("description") or "").split())
-    if not desc:
-        return "nodesc"
-    return "sha1:" + hashlib.sha1(desc.encode("utf-8")).hexdigest()[:12]
+    return " ".join(str(value or "").split()).lower()
 
 
-def cache_key_for_job(job: dict, scorer_version: str = DEFAULT_SCORER_VERSION) -> str:
-    """Cache key = stable job id + scorer version + JD content hash.
+def _norm_number(value):
+    """Canonical number: an integral float is the same as its int.
+
+    180000.0 and 180000 must hash identically -- a JSON round-trip
+    through different writers should not bust the cache.
+    """
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
+
+
+# Fields score_job(job, prefs) actually reads -- the exact boundary of
+# the cache key. Built by reading scoring.py, not by hashing the whole
+# job dict: hard_filter reads company / role_type / years_required /
+# base_salary_usd against exclude_companies / exclude_role_types /
+# max_years_required / min_base_usd; heuristic_scorer reads title /
+# description / location / base_salary_usd / years_required against
+# skills / preferred_locations. The fingerprint (company/title/
+# location/url/external_id) is the job's identity and stays the key's
+# first segment; the snapshot below is the "what was it scored ON".
+_JOB_INPUT_FIELDS = ("company", "title", "location", "url", "description",
+                     "base_salary_usd", "years_required", "role_type")
+_PREFS_INPUT_FIELDS = ("exclude_companies", "exclude_role_types",
+                       "max_years_required", "min_base_usd", "skills",
+                       "preferred_locations")
+
+
+def scoring_inputs_snapshot(job: dict, prefs: dict | None = None) -> dict:
+    """Canonical snapshot of every input score_job() reads.
+
+    Strings normalized, lists sorted (order is not an input), numbers
+    normalized. Two snapshots are equal exactly when score_job would
+    return the same verdict for both -- that is the promise the cache
+    key makes. Fields the scorer never reads (deprioritize_companies,
+    target_roles, needs_sponsorship, other_locations_ok, fetched_at,
+    ...) are deliberately absent: changing them must NOT re-score.
+    """
+    prefs = prefs or {}
+    job_part = {}
+    for field in _JOB_INPUT_FIELDS:
+        value = job.get(field)
+        if field in ("base_salary_usd", "years_required"):
+            job_part[field] = _norm_number(value)
+        else:
+            job_part[field] = _norm_text(value)
+    prefs_part = {}
+    for field in _PREFS_INPUT_FIELDS:
+        value = prefs.get(field)
+        if isinstance(value, list):
+            prefs_part[field] = sorted(_norm_text(v) for v in value)
+        elif isinstance(value, (int, float)):
+            prefs_part[field] = _norm_number(value)
+        else:
+            prefs_part[field] = _norm_text(value)
+    return {"job": job_part, "prefs": prefs_part}
+
+
+def _scoring_inputs_hash(job: dict, prefs: dict | None = None) -> str:
+    """Short sha1 of the canonical scoring-inputs snapshot (iteration 33)."""
+    snapshot = scoring_inputs_snapshot(job, prefs)
+    canonical = json.dumps(snapshot, sort_keys=True, ensure_ascii=False)
+    return "sha1:" + hashlib.sha1(canonical.encode("utf-8")).hexdigest()[:12]
+
+
+def cache_key_for_job(job: dict, prefs: dict | None = None,
+                      scorer_version: str = DEFAULT_SCORER_VERSION) -> str:
+    """Cache key = stable job id + scorer version + scoring-inputs hash.
 
     A changed scorer version busts every old entry on purpose, and
-    (iteration 32) a changed JD does too: the milestone-2 fingerprint
-    covers company/title/location/url but NOT the description, so
-    without the hash a one-word JD edit was invisible to the cache and
-    the stale verdict was served until TTL. Now it is a new key and the
-    job is re-scored -- the cache key is a promise that "same key means
-    same input", and the JD is part of the input.
+    (iteration 32) a changed JD does too. Iteration 33 completes the
+    promise: the hash now covers EVERY input score_job() reads --
+    description, salary, years, role_type, and the prefs fields the
+    scorer uses. Change the salary from $180k to $140k and the key
+    moves, so the stale "match" is never served: the job is re-scored
+    and the hard rule (below the $150k floor) now decides no_match.
+    The key is a promise that "same key means same input" -- and the
+    snapshot is the exact list of what counts as input.
     """
     job_id = job.get("id") or job_fingerprint(
         job.get("source", "unknown"), job.get("external_id", ""),
         job.get("company", ""), job.get("title", ""),
         job.get("location", ""), job.get("url", ""))
-    return f"{job_id}|{scorer_version}|{_description_hash(job)}"
+    return f"{job_id}|{scorer_version}|{_scoring_inputs_hash(job, prefs)}"
 
 
 def cached_score_job(job: dict, prefs: dict, scorer, cache: ResultCache,
@@ -319,7 +416,7 @@ def cached_score_job(job: dict, prefs: dict, scorer, cache: ResultCache,
     store the result, return it. Hit -> return the stored verdict, scorer
     never runs, no LLM money spent.
     """
-    key = cache_key_for_job(job, scorer_version)
+    key = cache_key_for_job(job, prefs, scorer_version)
     cached = cache.get(key, now=now)
     if cached is not None:
         return cached, True
@@ -429,11 +526,13 @@ def demo() -> None:
     """Deterministic demo (fake clock, no sleeping, no LLM calls)."""
     from job_agent.scoring import heuristic_scorer
 
-    prefs = {"excluded_companies": ["Microsoft"], "min_base_salary_usd": 150000}
+    prefs = {"excluded_companies": ["Microsoft"], "min_base_usd": 150000}
     jobs = [
         {"id": "sample:101", "company": "ExampleCloud", "title": "Backend Engineer",
-         "location": "Seattle, WA", "description": "Java distributed systems AWS",
-         "base_salary_usd": 180000},
+         "location": "Seattle, WA",
+         "description": "Java distributed systems AWS, Kafka event streaming, "
+                        "REST API design. Sponsorship available for work authorization.",
+         "base_salary_usd": 180000, "years_required": 3},
         {"id": "sample:102", "company": "DataFlow", "title": "Backend Engineer",
          "location": "Remote", "description": "Python Kafka",
          "base_salary_usd": 170000},
@@ -478,6 +577,20 @@ def demo() -> None:
         print(f"  JD 改几个字：cached={hit5}，评分器调用变成 {calls['n']} 次"
               f"——描述变了就是新键，旧结论不背新 JD 的锅")
         print(f"  缓存文件 {path.name}：删了它只丢省下的钱，结论随时能重算")
+    print("── 6. 迭代 33：薪资改了，旧结论不能再端上桌 ──")
+    cache6 = ResultCache(capacity=10, ttl_seconds=3600)
+    r6, hit6 = cached_score_job(jobs[0], prefs, counting_scorer, cache6, now=t0)
+    print(f"  $180k 评一次：cached={hit6} verdict={r6.verdict}")
+    r7, hit7 = cached_score_job(jobs[0], prefs, counting_scorer, cache6, now=t0 + 1)
+    print(f"  什么都没改再评：cached={hit7}（命中，评分器没再跑）")
+    cheaper = dict(jobs[0], base_salary_usd=140000)
+    r8, hit8 = cached_score_job(cheaper, prefs, counting_scorer, cache6, now=t0 + 2)
+    print(f"  薪资改成 $140k：cached={hit8} verdict={r8.verdict} "
+          f"({r8.hard_filter_failed})——键变了，重新评分，硬规则拦下")
+    harmless = dict(prefs, deprioritize_companies=["Amazon"])
+    r9, hit9 = cached_score_job(jobs[0], harmless, counting_scorer, cache6, now=t0 + 3)
+    print(f"  只改了不影响评分的偏好：cached={hit9}——不影响结论的输入"
+          f"不进键，改了也不浪费一次重评")
 
 
 if __name__ == "__main__":

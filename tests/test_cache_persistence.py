@@ -179,7 +179,9 @@ class TestDescriptionHashKey(unittest.TestCase):
         job = {"id": "sample:101", "company": "ExampleCloud",
                "title": "Backend Engineer", "location": "Seattle, WA"}
         self.assertEqual(cache_key_for_job(job), cache_key_for_job(job))
-        self.assertIn("nodesc", cache_key_for_job(job))
+        # No description on the record: the inputs hash covers the empty
+        # description, so the key is stable (iteration 33: no literal
+        # "nodesc" marker any more -- the snapshot hashes "" as-is).
 
     def test_jd_edit_rescores_integration(self):
         prefs = {"excluded_companies": ["Microsoft"],
