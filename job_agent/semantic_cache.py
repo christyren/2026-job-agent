@@ -1,0 +1,389 @@
+"""Iteration 34: semantic cache -- "same meaning counts as a hit".
+
+Iteration 33 finished the exact cache: the key is a hash of EVERY input
+score_job() reads, so a JD that changes by one word is a new key and is
+re-scored. That is correct -- and it is also wasteful in one specific
+way: the same job is often reposted with the JD reworded ("build
+distributed systems" becomes "develop distributed systems", the
+paragraphs reordered, a sentence trimmed). The verdict would be
+identical, but the exact key misses and we pay for a full re-score.
+
+A semantic cache fixes that by comparing MEANING instead of bytes:
+turn the job text into a vector, and if the new text is close enough
+(cosine similarity above a threshold) to a cached text, serve the
+stored verdict.
+
+Concepts for today:
+
+* Embedding (向量化): text -> a list of numbers (a vector) where
+  "similar meaning" becomes "small angle between vectors". Production
+  systems use a real embedding model (all-MiniLM-L6-v2,
+  text-embedding-3-small, ...). This module has NO API key and NO new
+  dependency, so it uses the honest stand-in: a TF (term-frequency)
+  vector -- one dimension per word, value = how many times the word
+  appears. Word order is lost, but "same words, different order" still
+  scores ~1.0, which is exactly the repost case we want to catch.
+  The vectorizer is a swappable function (see ``vectorize``): when a
+  real embedding model arrives, only that one function changes --
+  the lookup, the threshold and the guards stay the same. Milestone 4
+  did the same trick with the retriever interface.
+* Cosine similarity (余弦相似度): cos = dot(a, b) / (|a| * |b|).
+  1.0 = identical word mix, 0.0 = no word in common. It measures the
+  ANGLE between two vectors, not their length -- a long JD and a short
+  JD with the same words score 1.0. That is why it is the standard
+  similarity for embeddings, and why it is also blind to things a
+  bag of words cannot see (see the trap below).
+* Threshold as a precision dial (阈值是精度旋钮): 0.90 is the
+  starting point from the references. Too low and near-misses slip
+  through as hits (wrong verdict, served with confidence); too high
+  and nothing ever hits (the cache is decoration). The right value is
+  measured on YOUR traffic, not copied from a blog -- today's demo
+  prints the actual scores of paraphrase pairs vs near-miss pairs so
+  the gap is visible, not assumed.
+* The near-miss trap (词袋看不见否定与缺失): a JD that drops the
+  sponsorship sentence shares almost every word with the original --
+  cosine ~0.91 -- but the scorer's confidence differs by 0.15
+  (milestone 3: sponsorship mentioned is worth +0.15). Pure
+  similarity would serve the old 0.95 confidence for a JD that only
+  deserves 0.80. So a semantic hit ALSO requires the decisive flags
+  to agree (sponsorship mentioned? long JD?) and every NON-TEXT
+  scoring input to be identical (salary, years, role_type, location,
+  prefs). The semantic layer is only allowed to forgive WORDING
+  differences in the text -- never a real input change. That is
+  iteration 33's rule, kept: the snapshot boundary does not move,
+  only the text comparison inside it gets softer.
+* Same company only: two different companies never share a verdict,
+  however similar their JDs look. A semantic hit is "the same job,
+  reworded", not "a similar-sounding job".
+* Linear scan is fine at this scale (capacity 100, one scan per
+  miss), and it is HONEST about its cost: O(n) per lookup. At 10k+
+  entries the scan costs more than a fresh LLM call -- production
+  swaps the scan for an ANN index (FAISS / HNSW / Redis Search).
+  The lookup interface does not change when that happens.
+
+What this iteration deliberately does NOT do: it does not wire the
+semantic layer into tools.score_jobs yet (exact cache stays the
+production path; semantic lookup is opt-in through
+cached_score_job_semantic). It does not call any embedding API.
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+from collections import Counter
+
+from job_agent.cache import (
+    DEFAULT_SCORER_VERSION,
+    ResultCache,
+    cache_key_for_job,
+    scoring_inputs_snapshot,
+    _norm_text,
+)
+from job_agent.scoring import score_job
+
+# Starting point from the references (production semantic caches
+# typically run 0.90-0.95). Tune on your own traffic, not on a blog.
+DEFAULT_SEMANTIC_THRESHOLD = 0.90
+
+# Small English stopword list: words that carry no scoring meaning.
+# Dropping them keeps "the", "and", "we are looking for" from inflating
+# similarity between two unrelated JDs.
+STOPWORDS = frozenset("""
+    a an the and or of to in on for with we you our your is are was were
+    be been being will would can could should this that these those it its
+    as at by from about into over under after before between through
+    looking join team role work experience years plus per
+""".split())
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_SPONSORSHIP_RE = re.compile(r"sponsor|visa|work authorization")
+
+
+# ------------------------------------------------------------------ vectors
+def tokenize(text: str) -> list[str]:
+    """Lowercase, split on non-alphanumerics, drop stopwords.
+
+    "Senior Backend Engineer (Java)" -> ["senior", "backend", "engineer",
+    "java"]. Single letters and pure stopwords never become dimensions.
+    """
+    return [t for t in _TOKEN_RE.findall(_norm_text(text))
+            if t not in STOPWORDS and len(t) > 1]
+
+
+def tf_vector(text: str) -> dict[str, float]:
+    """Term-frequency vector: one dimension per surviving word.
+
+    Stand-in for a real embedding: same interface (text -> vector),
+    no API key, no dependency. A real model returns dense floats
+    instead of word counts; cosine similarity does not care.
+    """
+    counts = Counter(tokenize(text))
+    total = sum(counts.values())
+    if total == 0:
+        return {}
+    return {token: n / total for token, n in counts.items()}
+
+
+def cosine_similarity(a: dict[str, float], b: dict[str, float]) -> float:
+    """cos(a, b) = dot / (|a| * |b|). 1.0 = same word mix, 0.0 = disjoint.
+
+    Empty vector on either side -> 0.0 (nothing to compare), never a
+    division by zero and never a hit on an empty JD.
+    """
+    if not a or not b:
+        return 0.0
+    dot = sum(a[t] * b[t] for t in a.keys() & b.keys())
+    if dot == 0.0:
+        return 0.0
+    na = math.sqrt(sum(v * v for v in a.values()))
+    nb = math.sqrt(sum(v * v for v in b.values()))
+    return dot / (na * nb)
+
+
+# ------------------------------------------------------- what gets compared
+def canonical_job_text(job: dict) -> str:
+    """The text whose MEANING is compared: title + description."""
+    return _norm_text(f"{job.get('title', '')} {job.get('description', '')}")
+
+
+def decisive_flags(job: dict) -> dict:
+    """The scoring inputs a bag of words cannot see.
+
+    Mirrors heuristic_scorer (milestone 3): confidence +0.15 if the
+    text mentions sponsorship / visa / work authorization, +0.15 if
+    the description is >= 80 chars. Two texts can be 0.91 similar
+    and still disagree on these -- a JD that drops the sponsorship
+    sentence is the textbook case. A semantic hit requires the
+    flags to AGREE, so a wording change can never smuggle in a
+    confidence change. The guard is deliberately conservative: it
+    refuses whenever it cannot PROVE the decisive facts are the
+    same, and the job is simply re-scored (a miss costs money,
+    a false hit costs a wrong answer).
+    """
+    text = canonical_job_text(job)
+    return {
+        "sponsorship_mentioned": bool(_SPONSORSHIP_RE.search(text)),
+        "long_description": len(str(job.get("description", ""))) >= 80,
+    }
+
+
+def nontext_snapshot(job: dict, prefs: dict | None = None) -> str:
+    """Iteration 33's snapshot MINUS the text fields.
+
+    Every scoring input EXCEPT title/description, canonicalized to one
+    JSON string. A semantic hit requires this to be byte-identical:
+    salary, years, role_type, location, company, url and the prefs
+    fields the scorer reads must all be unchanged. Only the wording
+    of the text is allowed to differ -- that is the whole point of
+    this layer, and also its whole limit.
+    """
+    snapshot = scoring_inputs_snapshot(job, prefs)
+    job_part = {k: v for k, v in snapshot["job"].items()
+                if k not in ("title", "description")}
+    canonical = json.dumps({"job": job_part, "prefs": snapshot["prefs"]},
+                           sort_keys=True, ensure_ascii=False)
+    return canonical
+
+
+def semantic_meta(job: dict, prefs: dict | None = None) -> dict:
+    """Everything a semantic lookup needs, stored beside the verdict.
+
+    Kept in the ResultCache entry's ``meta`` (iteration 32's file
+    format carries it, old files just have no meta and can never
+    semantic-match -- they still exact-hit). The verdict stays the
+    truth; this is the index that finds it by meaning.
+    """
+    return {
+        "text": canonical_job_text(job),
+        "nont": nontext_snapshot(job, prefs),
+        "flags": decisive_flags(job),
+        "company": _norm_text(job.get("company", "")),
+    }
+
+
+# ------------------------------------------------------------------- cache
+class SemanticCache:
+    """Exact cache first, semantic match second, miss last.
+
+    Wraps a ResultCache (iteration 30-33). ``lookup`` returns
+    (kind, result, score) where kind is "exact" | "semantic" | None.
+    A semantic hit refreshes the matched entry's LRU position (it was
+    just used) and is counted separately from exact hits, so the
+    stats show how much of the saving came from meaning vs bytes.
+    """
+
+    def __init__(self, cache: ResultCache | None = None,
+                 threshold: float = DEFAULT_SEMANTIC_THRESHOLD,
+                 vectorize=tf_vector):
+        if not 0.0 <= threshold <= 1.0:
+            raise ValueError(f"threshold must be in [0, 1], got {threshold}")
+        self.cache = cache if cache is not None else ResultCache()
+        self.threshold = threshold
+        self.vectorize = vectorize
+        self.exact_hits = 0
+        self.semantic_hits = 0
+        self.misses = 0
+
+    # -- write -----------------------------------------------------------
+    def put(self, job: dict, prefs: dict | None, result,
+            scorer_version: str = DEFAULT_SCORER_VERSION,
+            now: float | None = None) -> str:
+        """Store a verdict WITH its semantic index. Returns the exact key."""
+        key = cache_key_for_job(job, prefs, scorer_version)
+        self.cache.put(key, result, now=now,
+                       meta=semantic_meta(job, prefs))
+        return key
+
+    # -- read ------------------------------------------------------------
+    def lookup(self, job: dict, prefs: dict | None = None,
+               scorer_version: str = DEFAULT_SCORER_VERSION,
+               threshold: float | None = None,
+               now: float | None = None):
+        """(kind, result, score) -- kind "exact" | "semantic", or (None, None, best).
+
+        Order matters: exact first (score 1.0, no judgement call),
+        semantic second (best cosine above threshold, with all guards),
+        miss last. Guards, in order: same company, same non-text
+        snapshot, same decisive flags, cosine >= threshold. The best
+        score is returned even on a miss, so callers (and the demo)
+        can see how close the miss was -- a miss at 0.89 and a miss
+        at 0.12 are very different tuning signals.
+        """
+        threshold = self.threshold if threshold is None else threshold
+        key = cache_key_for_job(job, prefs, scorer_version)
+        exact = self.cache.get(key, now=now)
+        if exact is not None:
+            self.exact_hits += 1
+            return "exact", exact, 1.0
+        text = canonical_job_text(job)
+        vector = self.vectorize(text)
+        nont = nontext_snapshot(job, prefs)
+        flags = decisive_flags(job)
+        company = _norm_text(job.get("company", ""))
+        best, best_score, best_key = None, 0.0, None
+        for entry_key, value, _stored_at, meta in self.cache.live_entries(now=now):
+            if not meta or not meta.get("text"):
+                continue  # pre-iteration-34 entry: exact-hit only
+            if meta.get("company") != company:
+                continue
+            if meta.get("nont") != nont:
+                continue  # a real input changed (salary, years, prefs...)
+            if meta.get("flags") != flags:
+                continue  # wording changed a decisive fact (sponsorship...)
+            score = cosine_similarity(vector, self.vectorize(meta["text"]))
+            if score > best_score:
+                best, best_score, best_key = value, score, entry_key
+        if best is not None and best_score >= threshold:
+            self.cache.touch(best_key, now=now)  # it was just used
+            self.semantic_hits += 1
+            return "semantic", best, round(best_score, 3)
+        self.misses += 1
+        return None, None, round(best_score, 3)
+
+    def stats(self) -> dict:
+        total = self.exact_hits + self.semantic_hits + self.misses
+        return {
+            "size": len(self.cache),
+            "exact_hits": self.exact_hits,
+            "semantic_hits": self.semantic_hits,
+            "misses": self.misses,
+            "hit_rate": round((self.exact_hits + self.semantic_hits) / total, 3)
+            if total else 0.0,
+            "semantic_share": round(
+                self.semantic_hits / (self.exact_hits + self.semantic_hits), 3)
+            if (self.exact_hits + self.semantic_hits) else 0.0,
+        }
+
+
+def cached_score_job_semantic(job: dict, prefs: dict, scorer,
+                              sem_cache: SemanticCache,
+                              scorer_version: str = DEFAULT_SCORER_VERSION,
+                              threshold: float | None = None,
+                              now: float | None = None):
+    """Score one job through exact + semantic cache.
+
+    Returns (MatchResult, kind, score): kind "exact" | "semantic" |
+    "fresh". "fresh" means the scorer ran and the verdict was stored
+    with its semantic index. The scorer never runs on an exact or
+    semantic hit.
+    """
+    kind, result, score = sem_cache.lookup(
+        job, prefs, scorer_version=scorer_version,
+        threshold=threshold, now=now)
+    if result is not None:
+        return result, kind, score
+    result = score_job(job, prefs, scorer=scorer)
+    sem_cache.put(job, prefs, result, scorer_version=scorer_version, now=now)
+    return result, "fresh", 0.0
+
+
+def format_semantic_stats(stats: dict) -> str:
+    return (f"语义缓存：{stats['size']} 条，精确命中 {stats['exact_hits']} 次 / "
+            f"语义命中 {stats['semantic_hits']} 次 / 未命中 {stats['misses']} 次，"
+            f"总命中率 {stats['hit_rate']:.1%}，语义命中占全部命中的 "
+            f"{stats['semantic_share']:.1%}")
+
+
+def demo() -> None:
+    """Deterministic demo (fake clock, no LLM calls, no network)."""
+    from job_agent.scoring import heuristic_scorer
+
+    prefs = {"skills": ["java", "kafka", "aws", "distributed systems"],
+             "preferred_locations": ["Seattle"],
+             "min_base_usd": 150000}
+    base = {
+        "id": "sample:201", "company": "ExampleCloud",
+        "title": "Backend Engineer", "location": "Seattle, WA",
+        "description": ("We are looking for a backend engineer to build "
+                        "distributed systems in Java on AWS with Kafka "
+                        "event streaming and REST API design. Sponsorship "
+                        "available for work authorization."),
+        "base_salary_usd": 180000, "years_required": 3,
+    }
+    calls = {"n": 0}
+
+    def counting_scorer(job, prefs):
+        calls["n"] += 1
+        return heuristic_scorer(job, prefs)
+
+    sem = SemanticCache(threshold=0.90)
+    t0 = 1000.0
+    print("── 1. 先评一次原版 JD（fresh，评分器跑 1 次）──")
+    r1, kind1, _ = cached_score_job_semantic(base, prefs, counting_scorer, sem, now=t0)
+    print(f"  kind={kind1} verdict={r1.verdict} confidence={r1.confidence} "
+          f"| 评分器调用 {calls['n']} 次")
+    print("── 2. 同一岗位重贴、JD 换了说法（同义词 + 换顺序）──")
+    reworded = dict(base, description=(
+        "Backend engineer to develop distributed systems using Java on AWS, "
+        "with event streaming via Kafka and REST API design. Sponsorship "
+        "available for work authorization."))
+    r2, kind2, s2 = cached_score_job_semantic(reworded, prefs, counting_scorer, sem, now=t0 + 1)
+    print(f"  kind={kind2} score={s2} verdict={r2.verdict} "
+          f"| 评分器仍是 {calls['n']} 次——意思一样，不用重算")
+    print("── 3. 陷阱：删掉 sponsorship 那句话，意思看着一样 ──")
+    flipped = dict(base, description=(
+        "We are looking for a backend engineer to build distributed "
+        "systems in Java on AWS with Kafka event streaming and REST "
+        "API design."))
+    sim = cosine_similarity(tf_vector(canonical_job_text(base)),
+                            tf_vector(canonical_job_text(flipped)))
+    r3, kind3, s3 = cached_score_job_semantic(flipped, prefs, counting_scorer, sem, now=t0 + 2)
+    print(f"  两版 JD 余弦相似度 {sim:.3f}（看着几乎一样），但 kind={kind3} "
+          f"score={s3}——decisive flags 不一致（sponsorship 掉了），拒绝语义命中")
+    print(f"  重新评分：verdict={r3.verdict} confidence={r3.confidence} "
+          f"（原版 {r1.confidence}，少了 sponsorship 的 0.15）| 评分器 {calls['n']} 次")
+    print("  如果阈值只看相似度，这一分就会被错发成 0.95——省一次调用，"
+          "赔一个错误答案")
+    print("── 4. 真改动：薪资 $180k → $140k，意思再像也不行 ──")
+    cheaper = dict(base, base_salary_usd=140000)
+    r4, kind4, s4 = cached_score_job_semantic(cheaper, prefs, counting_scorer, sem, now=t0 + 3)
+    print(f"  kind={kind4} verdict={r4.verdict}——非文本输入变了，语义层无权原谅")
+    print("── 5. 账本：阈值 0.90 这一天的数字 ──")
+    print("  " + format_semantic_stats(sem.stats()))
+    print("  提醒：0.90 是起点不是答案——生产里要在自己的流量上量"
+          " paraphrase 和 near-miss 两组的分数分布，再定阈值")
+
+
+if __name__ == "__main__":
+    demo()

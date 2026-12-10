@@ -103,7 +103,7 @@ import json
 import os
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from job_agent.jobs import job_fingerprint
@@ -128,6 +128,11 @@ _MISSING = object()
 class _Entry:
     value: object
     stored_at: float
+    # Optional per-entry index data (iteration 34: semantic cache stores
+    # the canonical text + non-text snapshot + decisive flags here so a
+    # lookup can find a verdict by meaning). Derived data, like the
+    # verdict itself: losing it only loses money already saved.
+    meta: dict = field(default_factory=dict)
 
 
 class ResultCache:
@@ -168,8 +173,11 @@ class ResultCache:
                 raise TypeError(
                     "only MatchResult values can persist; "
                     f"entry {key!r} holds {type(entry.value).__name__}")
-            entries.append({"key": key, "value": entry.value.to_dict(),
-                            "stored_at": entry.stored_at})
+            record = {"key": key, "value": entry.value.to_dict(),
+                      "stored_at": entry.stored_at}
+            if entry.meta:  # only when present: old readers ignore it
+                record["meta"] = dict(entry.meta)
+            entries.append(record)
         payload = {
             "format": CACHE_FILE_FORMAT,
             "capacity": self.capacity,
@@ -240,6 +248,9 @@ class ResultCache:
                 key = raw["key"]
                 value = validate_match_result(raw["value"])  # strict, reuse milestone 3
                 stored_at = float(raw["stored_at"])
+                meta = raw.get("meta") or {}
+                if not isinstance(meta, dict):
+                    meta = {}
             except (KeyError, TypeError, ValueError) as exc:
                 report["dropped_invalid"] += 1
                 report["errors"].append(f"bad entry skipped: {exc}")
@@ -248,7 +259,7 @@ class ResultCache:
                 report["dropped_expired"] += 1
                 cache.expired += 1
                 continue
-            cache._entries[key] = _Entry(value=value, stored_at=stored_at)
+            cache._entries[key] = _Entry(value=value, stored_at=stored_at, meta=meta)
             report["loaded"] += 1
         while len(cache._entries) > cache.capacity:  # file held more than capacity
             cache._entries.popitem(last=False)
@@ -271,14 +282,53 @@ class ResultCache:
         self.hits += 1
         return entry.value
 
-    def put(self, key: str, value, now: float | None = None) -> None:
+    def put(self, key: str, value, now: float | None = None,
+            meta: dict | None = None) -> None:
         now = time.time() if now is None else now
         if key in self._entries:
             self._entries.move_to_end(key)
-        self._entries[key] = _Entry(value=value, stored_at=now)
+        self._entries[key] = _Entry(value=value, stored_at=now,
+                                    meta=dict(meta) if meta else {})
         while len(self._entries) > self.capacity:
             self._entries.popitem(last=False)  # evict least recently used
             self.evictions += 1
+
+    def touch(self, key: str, now: float | None = None) -> bool:
+        """Mark an entry as just used (LRU refresh) without counting a hit.
+
+        Used by the semantic layer (iteration 34): a semantic hit reuses
+        the verdict, so the entry was used -- but it was NOT an exact
+        hit, and the exact-hit counter must not claim it. Returns False
+        when the key is absent or expired.
+        """
+        entry = self._entries.get(key, _MISSING)
+        if entry is _MISSING:
+            return False
+        now = time.time() if now is None else now
+        if now - entry.stored_at > self.ttl_seconds:
+            del self._entries[key]
+            self.expired += 1
+            return False
+        self._entries.move_to_end(key)
+        return True
+
+    def live_entries(self, now: float | None = None):
+        """[(key, value, stored_at, meta)] for entries not yet expired.
+
+        Expired entries are dropped and counted, exactly like get()
+        does on a read. Iteration 34's semantic scan uses this: it
+        needs the verdict AND its stored text/meta, which get() alone
+        cannot return.
+        """
+        now = time.time() if now is None else now
+        live = []
+        for key, entry in list(self._entries.items()):
+            if now - entry.stored_at > self.ttl_seconds:
+                del self._entries[key]
+                self.expired += 1
+                continue
+            live.append((key, entry.value, entry.stored_at, entry.meta))
+        return live
 
     def __len__(self) -> int:
         return len(self._entries)

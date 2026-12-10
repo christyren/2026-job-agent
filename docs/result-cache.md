@@ -53,7 +53,17 @@ print(cache.stats())        # hits / misses / hit_rate / evictions / expired
 - **旧条目无害**：迭代 32 的键形状一样（三段），但只哈希了描述，所以旧条目永远匹配不上新键——它们照常载入、静静躺着、7 天 TTL 一到过期。不写迁移代码：它们是派生数据，丢了只丢已经省下的钱，TTL 会收拾干净。
 - **demo 顺手修了一个旧 bug**：demo 里的 prefs 写的是 `min_base_salary_usd`，而 `hard_filter` 读的是 `min_base_usd`——薪资下限在 demo 里从没生效过（$140k 也拦不住）。已改成正确的键名；这是「字段名差一个词、测试还全绿」的典型教训：demo 的 prefs 是手写的，没走 `preferences.json`，所以没人发现。
 
+## 迭代 34（2026-12-10）：语义缓存（Semantic Cache）
+
+- **精确缓存的盲区**：迭代 33 的键是「全部输入的哈希」，JD 改一个字就是新键、重新评分——正确，但浪费：同一岗位重贴时 JD 常常只是换了说法（"build distributed systems" → "develop distributed systems"、段落换顺序、删一句废话），结论完全一样，却要重新付一次评分的钱。**语义缓存**补这一层：不比字节、比意思——把岗位文本变成向量，两版 JD 的余弦相似度过了阈值，就把旧结论端上桌。
+- **Embedding 与余弦相似度**：文本 → 一组数字（向量），"意思相近" 变成 "向量夹角小"。生产用真正的 embedding 模型（all-MiniLM-L6-v2、text-embedding-3-small 等）；本项目没有 API key、也不引新依赖，所以用诚实的替身：**TF 词频向量**（每个词一个维度，值是出现次数÷总数），词序丢了，但"同一批词、换个顺序"仍得 1.0——正好就是重贴 JD 的样子。向量化函数是可换的（`vectorize` 参数）：真模型来了只换这一个函数，查找、阈值、护栏都不动——和里程碑 4 的检索接口同一招。余弦相似度 `dot / (|a|·|b|)`：1.0 是同一批词、0.0 是完全不搭；它只看夹角不看长度，所以长 JD 和短 JD 用同一批词也能得 1.0。
+- **阈值是精度旋钮，不是真理**：起点 0.90（生产常见 0.90–0.95）。太低，意思"差不多"的岗位会被当成同一个、错答案照发；太高，什么都命中不了、缓存成摆设。正确值要在自己的流量上量两组分数的分布（paraphrase 组 vs near-miss 组）再定——今天的 demo 直接打印两组的实际分数，差距看得见、不是抄博客的。
+- **近 miss 陷阱（今天最值得记的一条）**：删掉 sponsorship 那句话的 JD，和原版余弦相似度 **0.929**——过了 0.90，但评分信心差 0.15（0.95 → 0.80，sponsorship 提到值 +0.15）。只看相似度，就会把旧的 0.95 错发出去。词袋看不见"缺了什么"。所以语义命中还要过三道护栏：**同公司**（不同公司绝不共用结论）、**非文本输入全等**（薪资/年限/地点/偏好快照去掉标题描述后逐字节相同——迭代 33 的边界没动，只是文本比较变软了）、**决定性 flags 一致**（sponsorship 提没提、描述够不够 80 字——照着 heuristic_scorer 的信心项抄的）。护栏故意保守：证明不了决定性事实相同，就拒绝命中、重新评分——漏命中只花钱，错命中赔答案。
+- **落盘**：语义索引（规范化文本 + 非文本快照 + flags + 公司）存在每条缓存记录的 `meta` 里，随迭代 32 的 `data/cache.json` 一起原子写盘；重启后语义命中还在。迭代 34 之前的旧记录没有 meta：精确命中照常，语义命中永远找不到它（不是 bug，是"旧记录没有索引"）。`ResultCache` 为此多了 `put(..., meta=)`、`live_entries()`（带 meta 的存活条目扫描）、`touch()`（语义命中刷新 LRU 位置、但不冒充精确命中计数）。
+- **成本与规模的老实话**：查找是 O(n) 全表扫描，容量 100 时忽略不计；上万条时扫描比重新调 LLM 还贵，生产要换 ANN 索引（FAISS / HNSW / Redis Search），查找接口不变。精确缓存仍是默认生产路径，语义层通过 `cached_score_job_semantic` 单独启用——没有接进 `tools.score_jobs`，那是下一步的决定。
+
 ## 参考
 - 文章：Atomic File Writes in Scripts: The Tempfile, fsync, Rename Pattern（bigiron.cc）——临时文件 + fsync + rename 三步、为什么临时文件必须和目标在同一目录（跨文件系统 rename 不原子）、close() 不等于落盘：https://www.bigiron.cc/guides/atomic-file-writes-in-scripts-tempfile-rename-fsync
 - LangChain 官方文档：LLM Caching（把模型调用结果按 prompt 缓存，同一招换了个名字）：https://python.langchain.com/docs/how_to/chat_model_caching/
 - Semantic Caching for LLM Applications: How I Cut Our API Bill by 60%（kkit.dev）：精确缓存 vs 语义缓存、相似度阈值怎么调（太高没命中、太低答错）、失效的三条触发条件（知识库变了 / 模型换了 / 时间敏感信息过期）：https://kkit.dev/blog/semantic-caching-llm-applications
+- 文章：LLM Semantic Caching: Stop Paying Twice（SumGuy）——亲手搭一个 45 行语义缓存 + 实测两组分数：paraphrase 组 0.903–0.964、near-miss 组 0.685–0.899，两组只差零点零几；LiteLLM 示例阈值 0.8 会把 6 个 near-miss 全放进来——阈值必须在自己的流量上调：https://sumguy.com/llm-semantic-caching/

@@ -1,0 +1,237 @@
+"""Iteration 34 tests: semantic cache (TF vectors + cosine + guards)."""
+import tempfile
+import unittest
+from pathlib import Path
+
+from job_agent.cache import ResultCache
+from job_agent.scoring import heuristic_scorer
+from job_agent.semantic_cache import (
+    DEFAULT_SEMANTIC_THRESHOLD,
+    SemanticCache,
+    cached_score_job_semantic,
+    canonical_job_text,
+    cosine_similarity,
+    decisive_flags,
+    nontext_snapshot,
+    semantic_meta,
+    tf_vector,
+    tokenize,
+)
+
+PREFS = {"skills": ["java", "kafka", "aws", "distributed systems"],
+         "preferred_locations": ["Seattle"],
+         "min_base_usd": 150000}
+
+BASE = {
+    "id": "sample:201", "company": "ExampleCloud",
+    "title": "Backend Engineer", "location": "Seattle, WA",
+    "description": ("We are looking for a backend engineer to build "
+                    "distributed systems in Java on AWS with Kafka "
+                    "event streaming and REST API design. Sponsorship "
+                    "available for work authorization."),
+    "base_salary_usd": 180000, "years_required": 3,
+}
+
+REWORDED = dict(BASE, description=(
+    "Backend engineer to develop distributed systems using Java on AWS, "
+    "with event streaming via Kafka and REST API design. Sponsorship "
+    "available for work authorization."))
+
+# Same words, but the sponsorship sentence is GONE -- the decisive fact
+# changed while the text stayed ~0.91 similar.
+NO_SPONSORSHIP = dict(BASE, description=(
+    "We are looking for a backend engineer to build distributed "
+    "systems in Java on AWS with Kafka event streaming and REST "
+    "API design."))
+
+FRONTEND = {
+    "id": "sample:202", "company": "ExampleCloud",
+    "title": "Frontend Engineer", "location": "Seattle, WA",
+    "description": ("Frontend engineer to build user interfaces in React "
+                    "and TypeScript with CSS design systems."),
+    "base_salary_usd": 180000, "years_required": 3,
+}
+
+
+def _score(base_job, prefs, sem, now=1000.0):
+    calls = {"n": 0}
+
+    def counting(job, prefs):
+        calls["n"] += 1
+        return heuristic_scorer(job, prefs)
+
+    result, kind, score = cached_score_job_semantic(
+        base_job, prefs, counting, sem, now=now)
+    return result, kind, score, calls["n"]
+
+
+class TestTokenizeAndCosine(unittest.TestCase):
+    def test_tokenize_lowercases_and_drops_stopwords(self):
+        self.assertEqual(
+            tokenize("We Are Looking For A Backend Engineer"),
+            ["backend", "engineer"])
+
+    def test_tokenize_empty(self):
+        self.assertEqual(tokenize(""), [])
+        self.assertEqual(tokenize("the and of"), [])
+
+    def test_cosine_identical_is_one(self):
+        v = tf_vector(canonical_job_text(BASE))
+        self.assertAlmostEqual(cosine_similarity(v, v), 1.0)
+
+    def test_cosine_disjoint_is_zero(self):
+        self.assertEqual(cosine_similarity(
+            tf_vector("java kafka backend"),
+            tf_vector("react typescript frontend")), 0.0)
+
+    def test_cosine_empty_is_zero_never_crashes(self):
+        self.assertEqual(cosine_similarity({}, tf_vector("java")), 0.0)
+        self.assertEqual(cosine_similarity(tf_vector("java"), {}), 0.0)
+
+    def test_cosine_word_order_does_not_matter(self):
+        self.assertAlmostEqual(
+            cosine_similarity(tf_vector("java kafka aws"),
+                              tf_vector("aws kafka java")), 1.0)
+
+
+class TestSemanticLookup(unittest.TestCase):
+    def setUp(self):
+        self.sem = SemanticCache(threshold=0.90)
+        self.t0 = 1000.0
+        # Seed: score the base JD once (fresh).
+        _, kind, _, _ = _score(BASE, PREFS, self.sem, now=self.t0)
+        self.assertEqual(kind, "fresh")
+
+    def test_exact_hit_still_wins(self):
+        _, kind, score, calls = _score(BASE, PREFS, self.sem, now=self.t0 + 1)
+        self.assertEqual(kind, "exact")
+        self.assertEqual(score, 1.0)
+        self.assertEqual(calls, 0)
+
+    def test_reworded_jd_semantic_hit(self):
+        sim = cosine_similarity(tf_vector(canonical_job_text(BASE)),
+                                tf_vector(canonical_job_text(REWORDED)))
+        self.assertGreaterEqual(sim, 0.90)  # the pair is built to clear it
+        result, kind, score, calls = _score(REWORDED, PREFS, self.sem,
+                                            now=self.t0 + 1)
+        self.assertEqual(kind, "semantic")
+        self.assertGreaterEqual(score, 0.90)
+        self.assertEqual(result.verdict, "match")
+        self.assertEqual(calls, 0)  # scorer never ran
+
+    def test_sponsorship_dropped_refused_despite_high_similarity(self):
+        """The trap: 0.91 similar, but a decisive fact changed."""
+        sim = cosine_similarity(tf_vector(canonical_job_text(BASE)),
+                                tf_vector(canonical_job_text(NO_SPONSORSHIP)))
+        self.assertGreaterEqual(sim, 0.90)  # similarity alone would hit
+        self.assertNotEqual(decisive_flags(BASE),
+                            decisive_flags(NO_SPONSORSHIP))
+        result, kind, score, calls = _score(NO_SPONSORSHIP, PREFS, self.sem,
+                                            now=self.t0 + 1)
+        self.assertEqual(kind, "fresh")  # flags guard refuses the hit
+        self.assertEqual(calls, 1)       # re-scored, honestly
+        self.assertEqual(result.confidence, 0.80)  # 0.95 -> 0.80
+
+    def test_salary_change_refused(self):
+        """Iteration 33's rule survives the semantic layer."""
+        cheaper = dict(BASE, base_salary_usd=140000)
+        result, kind, _, calls = _score(cheaper, PREFS, self.sem,
+                                        now=self.t0 + 1)
+        self.assertEqual(kind, "fresh")
+        self.assertEqual(result.verdict, "no_match")
+        # calls == 0, NOT 1: the hard rule (below the $150k floor)
+        # decides no_match before the scorer ever runs -- the same
+        # "re-score is free" behavior iteration 33 documented.
+        self.assertEqual(calls, 0)
+
+    def test_different_company_never_matches(self):
+        other = dict(REWORDED, company="OtherCorp")
+        _, kind, _, calls = _score(other, PREFS, self.sem, now=self.t0 + 1)
+        self.assertEqual(kind, "fresh")
+        self.assertEqual(calls, 1)
+
+    def test_different_role_below_threshold(self):
+        sim = cosine_similarity(tf_vector(canonical_job_text(BASE)),
+                                tf_vector(canonical_job_text(FRONTEND)))
+        self.assertLess(sim, 0.90)
+        _, kind, _, calls = _score(FRONTEND, PREFS, self.sem, now=self.t0 + 1)
+        self.assertEqual(kind, "fresh")
+        self.assertEqual(calls, 1)
+
+    def test_threshold_is_a_dial(self):
+        """The same reworded pair hits at 0.90 and misses at 0.95."""
+        sem_strict = SemanticCache(threshold=0.95)
+        _score(BASE, PREFS, sem_strict, now=self.t0)
+        _, kind, _, _ = _score(REWORDED, PREFS, sem_strict, now=self.t0 + 1)
+        self.assertEqual(kind, "fresh")
+
+    def test_empty_description_never_semantic_hits(self):
+        empty = dict(BASE, description="")
+        _, kind, score, _ = _score(empty, PREFS, self.sem, now=self.t0 + 1)
+        self.assertEqual(kind, "fresh")
+        self.assertEqual(score, 0.0)
+
+    def test_stats_split_exact_and_semantic(self):
+        _score(BASE, PREFS, self.sem, now=self.t0 + 1)      # exact
+        _score(REWORDED, PREFS, self.sem, now=self.t0 + 2)  # semantic
+        _score(FRONTEND, PREFS, self.sem, now=self.t0 + 3)  # fresh
+        stats = self.sem.stats()
+        self.assertEqual(stats["exact_hits"], 1)
+        self.assertEqual(stats["semantic_hits"], 1)
+        # misses == 2: the FRONTEND miss here + the setUp seed (fresh).
+        self.assertEqual(stats["misses"], 2)
+        self.assertEqual(stats["hit_rate"], 0.5)
+        self.assertEqual(stats["semantic_share"], 0.5)
+
+    def test_invalid_threshold_rejected(self):
+        with self.assertRaises(ValueError):
+            SemanticCache(threshold=1.5)
+
+
+class TestSemanticPersistence(unittest.TestCase):
+    def test_semantic_hit_survives_restart(self):
+        """meta rides in the cache file (iteration 32 format)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "cache.json"
+            sem = SemanticCache(threshold=0.90)
+            _score(BASE, PREFS, sem, now=1000.0)
+            sem.cache.save(path)
+            reloaded, _report = ResultCache.load(path, now=1001.0)
+            sem2 = SemanticCache(cache=reloaded, threshold=0.90)
+            result, kind, score, calls = _score(REWORDED, PREFS, sem2,
+                                                now=1002.0)
+            self.assertEqual(kind, "semantic")
+            self.assertGreaterEqual(score, 0.90)
+            self.assertEqual(calls, 0)
+
+    def test_old_entries_without_meta_exact_hit_only(self):
+        """Pre-iteration-34 entries have no meta: exact-hit yes,
+        semantic-hit no (they simply cannot be found by meaning)."""
+        from job_agent.cache import cached_score_job
+        cache = ResultCache(capacity=10, ttl_seconds=3600)
+        cached_score_job(BASE, PREFS, heuristic_scorer, cache, now=1000.0)
+        sem = SemanticCache(cache=cache, threshold=0.90)
+        _, kind, _, calls = _score(REWORDED, PREFS, sem, now=1001.0)
+        self.assertEqual(kind, "fresh")  # no meta -> no semantic match
+        self.assertEqual(calls, 1)
+
+
+class TestMetaHelpers(unittest.TestCase):
+    def test_nontext_snapshot_ignores_text_but_not_salary(self):
+        a = nontext_snapshot(BASE, PREFS)
+        self.assertEqual(a, nontext_snapshot(REWORDED, PREFS))
+        self.assertNotEqual(a, nontext_snapshot(
+            dict(BASE, base_salary_usd=140000), PREFS))
+        self.assertNotEqual(a, nontext_snapshot(BASE, dict(
+            PREFS, min_base_usd=160000)))
+
+    def test_semantic_meta_shape(self):
+        meta = semantic_meta(BASE, PREFS)
+        self.assertEqual(meta["company"], "examplecloud")
+        self.assertTrue(meta["flags"]["sponsorship_mentioned"])
+        self.assertTrue(meta["flags"]["long_description"])
+        self.assertIn("java", meta["text"])
+
+
+if __name__ == "__main__":
+    unittest.main()
