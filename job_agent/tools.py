@@ -92,6 +92,15 @@ def score_jobs(source: str = "eval") -> dict:
     est. dollars saved). The 'eval' path deliberately does NOT use the
     cache: an eval must measure the scorer, not the cache — a stale
     cached verdict could fake a 10/10 after the scorer changed.
+    Iteration 35: the 'store' path now scores through the shared
+    SEMANTIC cache (semantic_cache.get_shared_semantic_cache): three
+    levels, exact -> semantic -> fresh. Each row carries kind
+    ("exact" | "semantic" | "fresh") and similarity (1.0 / cosine /
+    None on fresh -- fresh means we scored, not that similarity was 0),
+    cached=True still means kind != "fresh", and the "cache" block is
+    the combined three-level stats (exact_hits / semantic_hits /
+    misses / hit_rate / semantic_share / calls_saved / est_usd_saved).
+    The eval path still bypasses every cache, semantic included.
     Nothing here ever submits an application; needs_review means a human decides.
     """
     from collections import Counter
@@ -112,23 +121,29 @@ def score_jobs(source: str = "eval") -> dict:
             "verdicts": dict(Counter(r["got"] for r in report["rows"])),
         }
     if source == "store":
-        from .cache import cached_score_job, get_shared_cache, persist_shared_cache
+        from .cache import persist_shared_cache
         from .scoring import heuristic_scorer
+        from .semantic_cache import (cached_score_job_semantic,
+                                     get_shared_semantic_cache)
 
-        cache = get_shared_cache()
+        sem = get_shared_semantic_cache()
         rows = []
         for j in load_store():
-            result, was_cached = cached_score_job(
-                j, prefs, heuristic_scorer, cache)
+            result, kind, score = cached_score_job_semantic(
+                j, prefs, heuristic_scorer, sem)
             rows.append({"id": j.get("id"), "company": j.get("company"),
-                         "cached": was_cached, **result.to_dict()})
+                         "kind": kind,
+                         "similarity": score if kind != "fresh" else None,
+                         "cached": kind != "fresh", **result.to_dict()})
         # Iteration 32 write-through: verdicts computed in this process
         # are still hits in the next one (data/cache.json, atomic save).
+        # The semantic index rides in the same file (meta per entry).
         persist_shared_cache()
         return {"source": "store", "scored": len(rows),
                 "verdicts": dict(Counter(r["verdict"] for r in rows)),
+                "kinds": dict(Counter(r["kind"] for r in rows)),
                 "cached": sum(1 for r in rows if r["cached"]),
-                "cache": cache.stats(), "rows": rows}
+                "cache": sem.combined_stats(), "rows": rows}
     raise ValueError(f"unknown source: {source} (use 'eval' or 'store')")
 
 
@@ -150,15 +165,27 @@ def cache_stats(action: str = "stats") -> dict:
                      never touches durable truth (applications / memory
                      / approvals): the cache file is derived data and
                      rebuilds itself from scratch.
+    Iteration 35: when a shared semantic wrapper exists, the stats
+    reply also carries its three-level block ("semantic") and the
+    summary appends the semantic line -- the exact-cache numbers
+    alone undercount the saving (a semantic hit is an exact-cache
+    miss underneath). Asking for stats must not create the wrapper,
+    so this reads it only if score_jobs already built one.
     """
     from .cache import (delete_persisted_cache, format_cache_stats,
                         get_shared_cache)
+    from .semantic_cache import format_semantic_stats, shared_semantic_stats
 
     cache = get_shared_cache()
     if action == "stats":
         stats = cache.stats()
-        return {"action": "stats", "cache": stats,
-                "summary": format_cache_stats(stats)}
+        reply = {"action": "stats", "cache": stats,
+                 "summary": format_cache_stats(stats)}
+        sem = shared_semantic_stats()
+        if sem is not None:
+            reply["semantic"] = sem
+            reply["summary"] += "；" + format_semantic_stats(sem)
+        return reply
     if action == "clear":
         dropped = cache.clear()
         file_deleted = delete_persisted_cache()

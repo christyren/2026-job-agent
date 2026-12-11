@@ -60,7 +60,15 @@ print(cache.stats())        # hits / misses / hit_rate / evictions / expired
 - **阈值是精度旋钮，不是真理**：起点 0.90（生产常见 0.90–0.95）。太低，意思"差不多"的岗位会被当成同一个、错答案照发；太高，什么都命中不了、缓存成摆设。正确值要在自己的流量上量两组分数的分布（paraphrase 组 vs near-miss 组）再定——今天的 demo 直接打印两组的实际分数，差距看得见、不是抄博客的。
 - **近 miss 陷阱（今天最值得记的一条）**：删掉 sponsorship 那句话的 JD，和原版余弦相似度 **0.929**——过了 0.90，但评分信心差 0.15（0.95 → 0.80，sponsorship 提到值 +0.15）。只看相似度，就会把旧的 0.95 错发出去。词袋看不见"缺了什么"。所以语义命中还要过三道护栏：**同公司**（不同公司绝不共用结论）、**非文本输入全等**（薪资/年限/地点/偏好快照去掉标题描述后逐字节相同——迭代 33 的边界没动，只是文本比较变软了）、**决定性 flags 一致**（sponsorship 提没提、描述够不够 80 字——照着 heuristic_scorer 的信心项抄的）。护栏故意保守：证明不了决定性事实相同，就拒绝命中、重新评分——漏命中只花钱，错命中赔答案。
 - **落盘**：语义索引（规范化文本 + 非文本快照 + flags + 公司）存在每条缓存记录的 `meta` 里，随迭代 32 的 `data/cache.json` 一起原子写盘；重启后语义命中还在。迭代 34 之前的旧记录没有 meta：精确命中照常，语义命中永远找不到它（不是 bug，是"旧记录没有索引"）。`ResultCache` 为此多了 `put(..., meta=)`、`live_entries()`（带 meta 的存活条目扫描）、`touch()`（语义命中刷新 LRU 位置、但不冒充精确命中计数）。
-- **成本与规模的老实话**：查找是 O(n) 全表扫描，容量 100 时忽略不计；上万条时扫描比重新调 LLM 还贵，生产要换 ANN 索引（FAISS / HNSW / Redis Search），查找接口不变。精确缓存仍是默认生产路径，语义层通过 `cached_score_job_semantic` 单独启用——没有接进 `tools.score_jobs`，那是下一步的决定。
+- **成本与规模的老实话**：查找是 O(n) 全表扫描，容量 100 时忽略不计；上万条时扫描比重新调 LLM 还贵，生产要换 ANN 索引（FAISS / HNSW / Redis Search），查找接口不变。迭代 35 已把语义层接进 `tools.score_jobs('store')`，三级缓存是现在的默认生产路径（见下节）。
+
+## 迭代 35（2026-12-11）：语义层接进工具（三级缓存）
+
+- **接线本身只有三处**：`score_jobs('store')` 改调 `cached_score_job_semantic`（不再调 `cached_score_job`）、每行多两个字段 `kind`（exact / semantic / fresh）与 `similarity`（精确命中 1.0、语义命中是余弦值、fresh 是 `None`——fresh 的意思是"我们重新评了"，不是"相似度为 0"）、回复的 `"cache"` 块换成三级合并统计（`combined_stats()`）。`eval` 路径仍绕开一切缓存——eval 测的是评分器，不是缓存。
+- **共享单例 + 换包装护栏**：`get_shared_semantic_cache()` 是包着共享 `ResultCache` 的单例。`reset_shared_cache()` 会换掉底层的 `ResultCache` 实例，如果语义包装还指着旧实例，工具就会对着一个"死缓存"评分（写进去的东西下个进程看不见、读也读不到新条目）。所以每次取共享语义缓存时先比对：包装的 `.cache` 不是当前共享实例就重新包。计数器随包装一起重开——没关系，计数器本来就是会话统计（迭代 32 定下的规矩）。
+- **省钱数字要按三级算**：底层 `ResultCache.stats()` 的 `hits` 只数精确命中——语义命中在它眼里是一次 get() 未命中（精确键没对上），所以光看它会低估省下的钱。`combined_stats()` 以 `SemanticCache` 的计数器为准：`calls_saved = exact_hits + semantic_hits`，美元数仍按每次评分 $0.011 算。`cache_stats` 的回复里两行都留着：精确行是底层真相、语义行是三级真相，别只看一行下结论。
+- **只读操作不准创建状态**：`cache_stats('stats')` 只在共享语义包装已经存在时才附上 `"semantic"` 块；如果从来没跑过 `score_jobs('store')`，回复里就没有这一块。"问问缓存怎么样"不应该悄悄创建一个缓存——和里程碑 5 "读状态不写状态"同一条规矩。
+- **实测（工具层真跑）**：原版 JD 第一次 fresh（match, 0.95）→ 同一岗位再跑 exact（similarity 1.0、命中率 0.5）→ 重贴换说法 semantic（相似度 0.914、verdict 与 confidence 原样、省下第 2 次调用）→ 删 sponsorship 句重贴 fresh（重新评分、confidence 0.80）。`cache_stats` 的 summary 现在是两行：精确行 + 语义行。
 
 ## 参考
 - 文章：Atomic File Writes in Scripts: The Tempfile, fsync, Rename Pattern（bigiron.cc）——临时文件 + fsync + rename 三步、为什么临时文件必须和目标在同一目录（跨文件系统 rename 不原子）、close() 不等于落盘：https://www.bigiron.cc/guides/atomic-file-writes-in-scripts-tempfile-rename-fsync

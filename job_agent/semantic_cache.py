@@ -65,6 +65,14 @@ What this iteration deliberately does NOT do: it does not wire the
 semantic layer into tools.score_jobs yet (exact cache stays the
 production path; semantic lookup is opt-in through
 cached_score_job_semantic). It does not call any embedding API.
+
+Iteration 35 (2026-12-11) -- the wiring: tools.score_jobs('store')
+now scores through this module (exact -> semantic -> fresh), so the
+three-level stats become the tool reply. The shared SemanticCache is
+one module-level singleton wrapping the shared ResultCache, with a
+re-wrap guard: reset_shared_cache() replaces the underlying instance,
+and get_shared_semantic_cache() notices the wrapper is stale and
+re-wraps instead of scoring against a dead cache.
 """
 from __future__ import annotations
 
@@ -75,8 +83,10 @@ from collections import Counter
 
 from job_agent.cache import (
     DEFAULT_SCORER_VERSION,
+    EST_SCORING_COST_USD_PER_CALL,
     ResultCache,
     cache_key_for_job,
+    get_shared_cache,
     scoring_inputs_snapshot,
     _norm_text,
 )
@@ -295,6 +305,31 @@ class SemanticCache:
             if (self.exact_hits + self.semantic_hits) else 0.0,
         }
 
+    def combined_stats(self) -> dict:
+        """Three-level counters + the dollars line, in one dict.
+
+        The tool reply (iteration 31) used ResultCache.stats(), whose
+        ``hits`` counts only exact get() hits -- a semantic hit is a
+        get() MISS underneath (the exact key did not match) followed by
+        a vector match, so the raw cache counters undercount the saving.
+        The SemanticCache counters are the source of truth for hits:
+        calls_saved = exact_hits + semantic_hits. Size / capacity /
+        evictions / expired still come from the underlying cache, which
+        is the only one that owns entries. Counters are session stats
+        (iteration 32): they reset on restart, entries do not.
+        """
+        base = self.cache.stats()
+        s = self.stats()
+        hits = s["exact_hits"] + s["semantic_hits"]
+        return {**s,
+                "hits": hits,
+                "capacity": base["capacity"],
+                "evictions": base["evictions"],
+                "expired": base["expired"],
+                "calls_saved": hits,
+                "est_usd_saved": round(
+                    hits * EST_SCORING_COST_USD_PER_CALL, 4)}
+
 
 def cached_score_job_semantic(job: dict, prefs: dict, scorer,
                               sem_cache: SemanticCache,
@@ -323,6 +358,52 @@ def format_semantic_stats(stats: dict) -> str:
             f"语义命中 {stats['semantic_hits']} 次 / 未命中 {stats['misses']} 次，"
             f"总命中率 {stats['hit_rate']:.1%}，语义命中占全部命中的 "
             f"{stats['semantic_share']:.1%}")
+
+
+def format_combined_stats(stats: dict) -> str:
+    """One line for the tool reply: three levels + dollars saved."""
+    return (format_semantic_stats(stats) +
+            f"，省下约 {stats['calls_saved']} 次评分调用"
+            f"（约 ${stats['est_usd_saved']:.4f}）")
+
+
+# --------------------------------------------- shared semantic cache (it. 35)
+_SHARED_SEMANTIC_CACHE: "SemanticCache | None" = None
+
+
+def get_shared_semantic_cache() -> SemanticCache:
+    """The one SemanticCache the tools share, wrapping the shared ResultCache.
+
+    Re-wrap guard: reset_shared_cache() replaces the underlying
+    ResultCache instance. If this wrapper still pointed at the old one,
+    the tool would score against a dead cache (writes invisible to the
+    next process, reads missing fresh entries). So whenever the wrapped
+    instance is not the current shared cache, build a fresh wrapper --
+    counters restart with it, which is fine: counters are session stats.
+    """
+    global _SHARED_SEMANTIC_CACHE
+    shared = get_shared_cache()
+    if _SHARED_SEMANTIC_CACHE is None or _SHARED_SEMANTIC_CACHE.cache is not shared:
+        _SHARED_SEMANTIC_CACHE = SemanticCache(cache=shared)
+    return _SHARED_SEMANTIC_CACHE
+
+
+def reset_shared_semantic_cache() -> SemanticCache:
+    """Drop the shared wrapper (tests): the next get rebuilds it."""
+    global _SHARED_SEMANTIC_CACHE
+    _SHARED_SEMANTIC_CACHE = None
+    return get_shared_semantic_cache()
+
+
+def shared_semantic_stats() -> dict | None:
+    """Three-level counters if a shared wrapper exists, else None.
+
+    Read-only tools (cache_stats) use this instead of creating the
+    wrapper: asking \"how is the cache doing\" must not create state.
+    """
+    if _SHARED_SEMANTIC_CACHE is None:
+        return None
+    return _SHARED_SEMANTIC_CACHE.combined_stats()
 
 
 def demo() -> None:
