@@ -73,6 +73,14 @@ one module-level singleton wrapping the shared ResultCache, with a
 re-wrap guard: reset_shared_cache() replaces the underlying instance,
 and get_shared_semantic_cache() notices the wrapper is stale and
 re-wraps instead of scoring against a dead cache.
+
+Iteration 36 (2026-12-12) -- the skill-words guard: decisive_flags
+gains a third flag, "skills" (the set of SKILL_TERMS present in the
+text). A repost that swaps one decisive skill word -- Kafka ->
+RabbitMQ, Java -> Golang -- is refused even at cosine ~0.97 and
+re-scored. Old cache entries (iterations 34-35, flags without
+"skills") can never semantic-match again -- exact-hit only, same
+conservative degradation as iteration 34's no-meta entries.
 """
 from __future__ import annotations
 
@@ -108,6 +116,70 @@ STOPWORDS = frozenset("""
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _SPONSORSHIP_RE = re.compile(r"sponsor|visa|work authorization")
+
+
+# ------------------------------------------------- decisive skill vocabulary
+# Iteration 36: the skill-words guard. The TF bag of words cannot tell a
+# "requirement word" from filler: swap ONE word -- Java -> Golang,
+# Kafka -> RabbitMQ -- and cosine similarity stays ~0.97, but the job
+# is a different job FOR HER (iteration 35's exercise left this open).
+# So a semantic hit now also requires the SET of decisive skill terms
+# to be identical. The vocabulary is grounded in her own stack
+# (resume chunks keywords + prefs["skills"]) plus the backend terms
+# that actually appear in the JDs she applies to. It is a curated
+# list, not a dictionary: edit it when her stack or the market moves.
+# Deliberate exclusions: bare "go" (matches ordinary English -- "we
+# are going to..."), "c" and "r" (single letters). A term that cannot
+# be matched safely is left OUT; the guard only fires on terms it can
+# prove are present.
+SKILL_TERMS = frozenset({
+    # Languages
+    "java", "python", "c#", "c++", "typescript", "javascript", "golang",
+    "ruby", "rust", "scala", "kotlin", "sql",
+    # Frameworks / runtimes
+    "spring boot", "asp.net core", "asp.net", "react", "angular", "node.js",
+    # Cloud / infra
+    "aws", "azure", "gcp", "kubernetes", "docker", "terraform", "ecs",
+    "ci/cd",
+    # Messaging / data
+    "kafka", "rabbitmq", "sqs", "sns", "redis", "postgresql", "postgres",
+    "mysql", "mongodb", "dynamodb", "elasticsearch", "spark", "pyspark",
+    # Concepts that change the fit (matched as whole phrases)
+    "rest api", "graphql", "grpc", "microservices", "distributed systems",
+    "machine learning", "data pipelines", "nosql",
+})
+
+# Same skill, two spellings -- canonicalize so a reword is not refused
+# for spelling. This is milestone 4's SYNONYM_MAP idea, one line.
+_SKILL_ALIASES = {"postgresql": "postgres"}
+
+# Whole-term match with lookarounds, not \b: "c#" and "node.js" end in
+# non-word characters, so \b would never match them. The lookarounds
+# also stop "java" from matching inside "javascript" -- the scorer's
+# substring check (milestone 3) has exactly that bug; this guard does
+# not inherit it.
+_SKILL_PATTERNS = {
+    term: re.compile(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])")
+    for term in SKILL_TERMS
+}
+
+
+def skill_terms(text: str) -> frozenset:
+    """Decisive skill terms present in the text (whole-term match).
+
+    "Java and Kafka" -> frozenset({"java", "kafka"}). "javascript"
+    does NOT yield "java". Ordinary English ("we are going to")
+    yields nothing -- "go" is not in the vocabulary on purpose.
+    The input is normalized first (lowercase + whitespace collapsed),
+    so callers can pass raw JD text; decisive_flags passes the
+    already-normalized canonical text.
+    """
+    text = _norm_text(text)
+    found = set()
+    for term, pattern in _SKILL_PATTERNS.items():
+        if pattern.search(text):
+            found.add(_SKILL_ALIASES.get(term, term))
+    return frozenset(found)
 
 
 # ------------------------------------------------------------------ vectors
@@ -170,11 +242,24 @@ def decisive_flags(job: dict) -> dict:
     refuses whenever it cannot PROVE the decisive facts are the
     same, and the job is simply re-scored (a miss costs money,
     a false hit costs a wrong answer).
+
+    Iteration 36 adds the third flag, "skills": the set of decisive
+    skill terms present in the text (see SKILL_TERMS). Iteration 35
+    left this hole open -- "Java" -> "Golang" keeps cosine ~0.97
+    and the old sponsorship/length flags agree, so the old guard
+    would have served the old verdict for a job that asks for a
+    language she does not list. The skill set is compared as a
+    whole: one term added or dropped refuses the hit. Over-refusal
+    is possible (a true synonym the vocabulary does not know, e.g.
+    "RESTful API" for "REST API", is refused and re-scored) -- that
+    is the documented trade: a miss costs one scoring call, a false
+    hit costs a wrong answer served with confidence.
     """
     text = canonical_job_text(job)
     return {
         "sponsorship_mentioned": bool(_SPONSORSHIP_RE.search(text)),
         "long_description": len(str(job.get("description", ""))) >= 80,
+        "skills": sorted(skill_terms(text)),
     }
 
 
@@ -464,6 +549,24 @@ def demo() -> None:
     print("  " + format_semantic_stats(sem.stats()))
     print("  提醒：0.90 是起点不是答案——生产里要在自己的流量上量"
           " paraphrase 和 near-miss 两组的分数分布，再定阈值")
+    print("── 6. 新陷阱（迭代 36）：只把 Kafka 换成 RabbitMQ ──")
+    swapped = dict(base, description=(
+        "We are looking for a backend engineer to build distributed "
+        "systems in Java on AWS with RabbitMQ event streaming and REST "
+        "API design. Sponsorship available for work authorization."))
+    sim6 = cosine_similarity(tf_vector(canonical_job_text(base)),
+                             tf_vector(canonical_job_text(swapped)))
+    r6, kind6, s6 = cached_score_job_semantic(swapped, prefs, counting_scorer, sem, now=t0 + 4)
+    print(f"  两版 JD 余弦相似度 {sim6:.3f}（看着几乎一样），但 kind={kind6} "
+          f"score={s6}——技能词集合变了 (kafka → rabbitmq)，decisive flags "
+          f"不一致，拒绝语义命中")
+    print(f"  重新评分：verdict={r6.verdict} confidence={r6.confidence} "
+          f"| 评分器 {calls['n']} 次")
+    print("  这次重评后答案碰巧和原版一样——护栏不知道答案会不会变，"
+          "它只保证「不知道就不借答案」；漏命中只花一次评分的钱，"
+          "错命中赔一个错答案")
+    print("── 7. 账本（含第 6 段之后）──")
+    print("  " + format_semantic_stats(sem.stats()))
 
 
 if __name__ == "__main__":

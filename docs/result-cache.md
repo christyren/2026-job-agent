@@ -70,8 +70,18 @@ print(cache.stats())        # hits / misses / hit_rate / evictions / expired
 - **只读操作不准创建状态**：`cache_stats('stats')` 只在共享语义包装已经存在时才附上 `"semantic"` 块；如果从来没跑过 `score_jobs('store')`，回复里就没有这一块。"问问缓存怎么样"不应该悄悄创建一个缓存——和里程碑 5 "读状态不写状态"同一条规矩。
 - **实测（工具层真跑）**：原版 JD 第一次 fresh（match, 0.95）→ 同一岗位再跑 exact（similarity 1.0、命中率 0.5）→ 重贴换说法 semantic（相似度 0.914、verdict 与 confidence 原样、省下第 2 次调用）→ 删 sponsorship 句重贴 fresh（重新评分、confidence 0.80）。`cache_stats` 的 summary 现在是两行：精确行 + 语义行。
 
+## 迭代 36（2026-12-12）：决定性技能词护栏（Skill-Words Guard）
+
+- **昨天练习的答案，写成代码了**：12/11 练习①（Kafka → RabbitMQ）实测：两版 JD 余弦相似度 **0.955**，旧护栏（三道：同公司 / 非文本输入 / sponsorship 与长度 flags）全部通过——旧结论会被错发。练习②问护栏放哪：答案是放进 `decisive_flags` 里（命中前拦），而不是命中后验——因为 lookup 里 flags 比较本来就在那一行，加一个字段就生效，不用改查找逻辑；而且「命中前拦」和「命中后验」在这里没有区别：命中后验也是在返回结论之前、同一函数里做，代价相同。真正的区别在语义：flags 是「这条结论成立的前提条件」，技能词集合变了 = 前提变了，结论就不该借。
+- **词袋分不清「要求词」和「填充词」**：TF 向量里每个词都是一个维度、权重只看出现次数——"Kafka" 和 "the" 在向量里没有本质区别，换掉一个词只动一个维度，相似度几乎不动。但对她来说，"Kafka" 是「这份工作要不要我会的技能」，"the" 什么都不是。**相似度量的是「词重叠多少」，结论依赖的是「哪些词变了」**——这是两个不同的问题，阈值再怎么调也调不平。今天参考的 Dragonfly 实测正好是同一结论：意思相反的提示对，相似度中位数 0.94，比真正复述的 0.80 还高——没有哪一个阈值能干净地分开「安全命中」和「错答案」。
+- **护栏的做法**：`SKILL_TERMS` 词表（约 40 个词，取自她简历关键词 + prefs 技能 + 后端 JD 常词）+ `skill_terms(text)`（整词匹配，返回出现过的词的集合）+ `decisive_flags` 多一个 `"skills"` 字段（排好序的列表）。lookup 里 `meta["flags"] != flags` 这一行比较现在连技能集合一起比——集合差一个词就拒绝命中、重新评分。demo 第 6 段：Kafka → RabbitMQ，相似度 0.955，kind=fresh，评分器多跑一次；这次重评后答案碰巧和原版一样——护栏不知道答案会不会变，它只保证「不知道就不借答案」。
+- **三个实现细节，都值得记**：① **整词匹配不用 `\b`**：`c#`、`node.js` 以非单词字符结尾，`\b` 永远匹配不上，改用前后瞻 `(?<![a-z0-9])…(?![a-z0-9])`；② **"Java" ≠ "JavaScript"**：前后瞻保证 "javascript" 里不会抠出一个 "java"——评分器（里程碑 3）的子串检查恰恰有这个 bug（"javascript" 里含 "java" 也算技能重叠），护栏不继承它；③ **"go" 故意不在词表里**：裸词 "go" 会匹配日常英语（"we are going to…"），没法安全匹配的词宁可不进词表——护栏只对它能证明的东西负责。另有一处同义词处理：`postgresql` 统一记成 `postgres`（里程碑 4 同义词表的一行版），拼写不同不算技能变了。
+- **已知的代价，写在明处**：护栏会**多拒**——词表不知道的真同义词（"RESTful API" 对 "REST API"）会被拒绝、重新评分。这是故意的取舍：漏命中只花一次评分的钱（约 $0.011），错命中赔一个错答案；而且词表是可编辑的清单，发现一个真同义词就加一条，比放宽阈值安全。旧条目（迭代 34–35，flags 里没有 "skills"）永远语义匹配不上——精确命中照常，和迭代 34 的无 meta 旧条目同一条保守退化。
+- **验证**：单元测试 **391 个全部通过**（原 380 + 新 11：词提取 7、护栏 4）；评分 eval 10/10、batch eval 10/10、材料 eval 不变（cheap 70% / mid 85% / strong 100%）、planner eval 7/7、decisions 3/3、checker 8/8；工具层 `score_jobs('store')` 未改——flags 比较在 lookup 内部，工具自动继承新护栏。
+
 ## 参考
 - 文章：Atomic File Writes in Scripts: The Tempfile, fsync, Rename Pattern（bigiron.cc）——临时文件 + fsync + rename 三步、为什么临时文件必须和目标在同一目录（跨文件系统 rename 不原子）、close() 不等于落盘：https://www.bigiron.cc/guides/atomic-file-writes-in-scripts-tempfile-rename-fsync
 - LangChain 官方文档：LLM Caching（把模型调用结果按 prompt 缓存，同一招换了个名字）：https://python.langchain.com/docs/how_to/chat_model_caching/
 - Semantic Caching for LLM Applications: How I Cut Our API Bill by 60%（kkit.dev）：精确缓存 vs 语义缓存、相似度阈值怎么调（太高没命中、太低答错）、失效的三条触发条件（知识库变了 / 模型换了 / 时间敏感信息过期）：https://kkit.dev/blog/semantic-caching-llm-applications
 - 文章：LLM Semantic Caching: Stop Paying Twice（SumGuy）——亲手搭一个 45 行语义缓存 + 实测两组分数：paraphrase 组 0.903–0.964、near-miss 组 0.685–0.899，两组只差零点零几；LiteLLM 示例阈值 0.8 会把 6 个 near-miss 全放进来——阈值必须在自己的流量上调：https://sumguy.com/llm-semantic-caching/
+- 文章：Semantic Caching for LLM Apps: How It Works, How It Breaks（DragonflyDB，2026-12）——实测 120 对提示：意思相反的对子相似度中位数 0.94，比真正复述的 0.80 还高，0.85 阈值下 90% 的否定句和 70% 的改数字句都会被错命中；十行数字/日期检查能拦住全部改数字错误、租户过滤能隔开租户，但没有便宜护栏能拦住否定——和今天「相似度量的是词重叠、结论依赖的是哪些词变了」是同一结论：https://www.dragonflydb.io/guides/semantic-caching-for-llm-apps

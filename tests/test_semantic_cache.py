@@ -14,6 +14,7 @@ from job_agent.semantic_cache import (
     decisive_flags,
     nontext_snapshot,
     semantic_meta,
+    skill_terms,
     tf_vector,
     tokenize,
 )
@@ -188,6 +189,100 @@ class TestSemanticLookup(unittest.TestCase):
             SemanticCache(threshold=1.5)
 
 
+class TestSkillTerms(unittest.TestCase):
+    def test_extraction_basics(self):
+        self.assertEqual(skill_terms("Java and Kafka on AWS"),
+                         frozenset({"java", "kafka", "aws"}))
+
+    def test_javascript_is_not_java(self):
+        """Whole-term match: the scorer's substring check has this bug,
+        the guard does not inherit it."""
+        self.assertEqual(skill_terms("javascript developer"),
+                         frozenset({"javascript"}))
+        self.assertNotIn("java", skill_terms("javascript developer"))
+
+    def test_bare_go_matches_nothing(self):
+        """'go' is deliberately not in the vocabulary: it matches
+        ordinary English ('we are going to...')."""
+        self.assertEqual(skill_terms("we are going to build systems"),
+                         frozenset())
+
+    def test_phrase_terms_match_whole(self):
+        self.assertIn("rest api", skill_terms("REST API design"))
+        self.assertIn("distributed systems",
+                      skill_terms("build distributed systems"))
+
+    def test_restful_api_is_not_rest_api(self):
+        """Known over-refusal, pinned on purpose: a true synonym the
+        vocabulary does not know is refused and re-scored. A miss
+        costs one call; a false hit costs a wrong answer."""
+        self.assertNotIn("rest api", skill_terms("RESTful API design"))
+
+    def test_postgres_alias_canonicalizes(self):
+        self.assertEqual(skill_terms("postgresql database"),
+                         skill_terms("postgres database"))
+        self.assertEqual(skill_terms("postgresql database"),
+                         frozenset({"postgres"}))
+
+    def test_csharp_matches(self):
+        self.assertIn("c#", skill_terms("backend in C# and .NET"))
+
+
+class TestSkillGuard(unittest.TestCase):
+    def setUp(self):
+        self.sem = SemanticCache(threshold=0.90)
+        self.t0 = 1000.0
+        _, kind, _, _ = _score(BASE, PREFS, self.sem, now=self.t0)
+        self.assertEqual(kind, "fresh")
+
+    def _swapped(self, old, new):
+        return dict(BASE, description=BASE["description"].replace(old, new))
+
+    def test_kafka_to_rabbitmq_refused_despite_high_similarity(self):
+        """Iteration 35's exercise, closed in code: one skill word
+        swapped, cosine ~0.97, still re-scored."""
+        swapped = self._swapped("Kafka", "RabbitMQ")
+        sim = cosine_similarity(tf_vector(canonical_job_text(BASE)),
+                                tf_vector(canonical_job_text(swapped)))
+        self.assertGreaterEqual(sim, 0.90)  # similarity alone would hit
+        self.assertNotEqual(decisive_flags(BASE),
+                            decisive_flags(swapped))
+        result, kind, score, calls = _score(swapped, PREFS, self.sem,
+                                            now=self.t0 + 1)
+        self.assertEqual(kind, "fresh")
+        self.assertEqual(calls, 1)  # re-scored, honestly
+
+    def test_java_to_golang_refused_despite_high_similarity(self):
+        swapped = self._swapped("Java", "Golang")
+        sim = cosine_similarity(tf_vector(canonical_job_text(BASE)),
+                                tf_vector(canonical_job_text(swapped)))
+        self.assertGreaterEqual(sim, 0.90)
+        result, kind, score, calls = _score(swapped, PREFS, self.sem,
+                                            now=self.t0 + 1)
+        self.assertEqual(kind, "fresh")
+        self.assertEqual(calls, 1)
+
+    def test_filler_word_change_still_semantic_hit(self):
+        """The guard fires ONLY on skill words: rewording filler
+        text must not lose the hit."""
+        changed = dict(BASE, description=(
+            "We are looking for an amazing backend engineer to build "
+            "distributed systems in Java on AWS with Kafka event "
+            "streaming and REST API design. Sponsorship available for "
+            "work authorization."))
+        self.assertEqual(decisive_flags(BASE), decisive_flags(changed))
+        _, kind, score, calls = _score(changed, PREFS, self.sem,
+                                       now=self.t0 + 1)
+        self.assertEqual(kind, "semantic")
+        self.assertEqual(calls, 0)
+
+    def test_flags_carry_skill_set(self):
+        flags = decisive_flags(BASE)
+        self.assertEqual(flags["skills"],
+                         ["aws", "distributed systems", "java", "kafka",
+                          "rest api"])
+
+
 class TestSemanticPersistence(unittest.TestCase):
     def test_semantic_hit_survives_restart(self):
         """meta rides in the cache file (iteration 32 format)."""
@@ -230,6 +325,9 @@ class TestMetaHelpers(unittest.TestCase):
         self.assertEqual(meta["company"], "examplecloud")
         self.assertTrue(meta["flags"]["sponsorship_mentioned"])
         self.assertTrue(meta["flags"]["long_description"])
+        self.assertEqual(meta["flags"]["skills"],
+                         ["aws", "distributed systems", "java", "kafka",
+                          "rest api"])
         self.assertIn("java", meta["text"])
 
 
