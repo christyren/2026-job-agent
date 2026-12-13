@@ -81,6 +81,26 @@ RabbitMQ, Java -> Golang -- is refused even at cosine ~0.97 and
 re-scored. Old cache entries (iterations 34-35, flags without
 "skills") can never semantic-match again -- exact-hit only, same
 conservative degradation as iteration 34's no-meta entries.
+
+Iteration 37 (2026-12-13) -- the warn band (警告区间): between the
+warn floor (0.85) and the accept threshold (0.90) a candidate is
+NEITHER served NOR silently re-scored -- it is flagged "warn". The
+lookup returns the candidate so the caller can see it, but
+cached_score_job_semantic still pays for a fresh score; the row's
+kind="warn" tells the tool reply "a near-match existed, we did not
+trust it, a human should look". This is the explainx pattern
+("human review queue for similarities between configured warn band
+and accept threshold") and the same shape as milestone 3's
+needs_review: the system does not decide when it is not sure, it
+parks the case where a human can see it. A warn costs one scoring
+call (~$0.011) -- the same as a plain miss -- and buys a paper
+trail: the similarity, the candidate verdict, and the fresh verdict
+are all on the row, so a reviewer can later ask "was 0.87 actually
+safe to serve?" and answer from data instead of from a feeling.
+The band only fires when ALL the guards already pass (same company,
+same non-text snapshot, same decisive flags): a near-miss that
+fails a guard is a plain miss, never a warn -- the guards decide
+TRUST, the band decides CONFIDENCE.
 """
 from __future__ import annotations
 
@@ -103,6 +123,15 @@ from job_agent.scoring import score_job
 # Starting point from the references (production semantic caches
 # typically run 0.90-0.95). Tune on your own traffic, not on a blog.
 DEFAULT_SEMANTIC_THRESHOLD = 0.90
+
+# Warn band floor (iteration 37): a candidate scoring in
+# [WARN, THRESHOLD) is flagged, not served. Below WARN it is a plain
+# miss -- too far to even be interesting. Both numbers are dials, and
+# the band between them is where the tuning data lives: every warn
+# row carries the similarity AND the fresh verdict, so the next
+# tuning round can ask "how often was the candidate right?" instead
+# of guessing.
+DEFAULT_WARN_THRESHOLD = 0.85
 
 # Small English stopword list: words that carry no scoring meaning.
 # Dropping them keeps "the", "and", "we are looking for" from inflating
@@ -310,14 +339,21 @@ class SemanticCache:
 
     def __init__(self, cache: ResultCache | None = None,
                  threshold: float = DEFAULT_SEMANTIC_THRESHOLD,
+                 warn_threshold: float = DEFAULT_WARN_THRESHOLD,
                  vectorize=tf_vector):
         if not 0.0 <= threshold <= 1.0:
             raise ValueError(f"threshold must be in [0, 1], got {threshold}")
+        if not 0.0 <= warn_threshold < threshold:
+            raise ValueError(
+                f"warn_threshold must be in [0, threshold), got "
+                f"{warn_threshold} (threshold={threshold})")
         self.cache = cache if cache is not None else ResultCache()
         self.threshold = threshold
+        self.warn_threshold = warn_threshold
         self.vectorize = vectorize
         self.exact_hits = 0
         self.semantic_hits = 0
+        self.warns = 0
         self.misses = 0
 
     # -- write -----------------------------------------------------------
@@ -335,17 +371,24 @@ class SemanticCache:
                scorer_version: str = DEFAULT_SCORER_VERSION,
                threshold: float | None = None,
                now: float | None = None):
-        """(kind, result, score) -- kind "exact" | "semantic", or (None, None, best).
+        """(kind, result, score) -- kind "exact" | "semantic" | "warn",
+        or (None, None, best).
 
         Order matters: exact first (score 1.0, no judgement call),
         semantic second (best cosine above threshold, with all guards),
-        miss last. Guards, in order: same company, same non-text
-        snapshot, same decisive flags, cosine >= threshold. The best
-        score is returned even on a miss, so callers (and the demo)
-        can see how close the miss was -- a miss at 0.89 and a miss
-        at 0.12 are very different tuning signals.
+        warn third (best cosine in [warn_threshold, threshold), guards
+        still passed -- a candidate we will NOT serve, only flag), miss
+        last. Guards, in order: same company, same non-text snapshot,
+        same decisive flags, cosine >= warn floor. The best score is
+        returned even on a miss, so callers (and the demo) can see how
+        close the miss was -- a miss at 0.89 and a miss at 0.12 are
+        very different tuning signals. A warn returns the CANDIDATE
+        result: the caller must not serve it as the verdict (see
+        cached_score_job_semantic), but it is exactly what a human
+        reviewer needs to judge "was this near-match actually safe?"
         """
         threshold = self.threshold if threshold is None else threshold
+        warn_threshold = self.warn_threshold
         key = cache_key_for_job(job, prefs, scorer_version)
         exact = self.cache.get(key, now=now)
         if exact is not None:
@@ -373,6 +416,15 @@ class SemanticCache:
             self.cache.touch(best_key, now=now)  # it was just used
             self.semantic_hits += 1
             return "semantic", best, round(best_score, 3)
+        if best is not None and best_score >= warn_threshold:
+            # Warn band (iteration 37): guards passed, but the wording
+            # drifted far enough that we will not serve the old verdict
+            # on similarity alone. Flag it -- do NOT touch the entry's
+            # LRU position (a warn is not a use) and do NOT count it as
+            # a hit (calls_saved must not include it: we are about to
+            # pay for a fresh score).
+            self.warns += 1
+            return "warn", best, round(best_score, 3)
         self.misses += 1
         return None, None, round(best_score, 3)
 
@@ -382,6 +434,7 @@ class SemanticCache:
             "size": len(self.cache),
             "exact_hits": self.exact_hits,
             "semantic_hits": self.semantic_hits,
+            "warns": self.warns,
             "misses": self.misses,
             "hit_rate": round((self.exact_hits + self.semantic_hits) / total, 3)
             if total else 0.0,
@@ -424,15 +477,33 @@ def cached_score_job_semantic(job: dict, prefs: dict, scorer,
     """Score one job through exact + semantic cache.
 
     Returns (MatchResult, kind, score): kind "exact" | "semantic" |
-    "fresh". "fresh" means the scorer ran and the verdict was stored
-    with its semantic index. The scorer never runs on an exact or
-    semantic hit.
+    "warn" | "fresh". "fresh" means the scorer ran and the verdict
+    was stored with its semantic index. The scorer never runs on an
+    exact or semantic hit. "warn" (iteration 37) means a candidate
+    sat in the warn band [warn_threshold, threshold): the cached
+    verdict was NOT served -- the scorer ran and the FRESH result is
+    returned -- but the kind says "a near-match existed, a human
+    should look at this row". A warn costs exactly one scoring call,
+    the same as a miss; what it buys is a reviewable paper trail
+    (similarity + candidate + fresh verdict) instead of a silent
+    re-score. Callers that want the candidate itself should call
+    lookup() directly; this function deliberately returns only the
+    fresh verdict, so a warn can never leak a borrowed answer into
+    a downstream decision.
     """
     kind, result, score = sem_cache.lookup(
         job, prefs, scorer_version=scorer_version,
         threshold=threshold, now=now)
-    if result is not None:
+    if kind in ("exact", "semantic"):
         return result, kind, score
+    if kind == "warn":
+        # Do NOT serve the candidate. Score fresh, store it (the new
+        # wording becomes a second index entry), and keep kind="warn"
+        # so the row is visible as a near-match, not a plain fresh.
+        fresh = score_job(job, prefs, scorer=scorer)
+        sem_cache.put(job, prefs, fresh, scorer_version=scorer_version,
+                      now=now)
+        return fresh, "warn", score
     result = score_job(job, prefs, scorer=scorer)
     sem_cache.put(job, prefs, result, scorer_version=scorer_version, now=now)
     return result, "fresh", 0.0
@@ -440,7 +511,8 @@ def cached_score_job_semantic(job: dict, prefs: dict, scorer,
 
 def format_semantic_stats(stats: dict) -> str:
     return (f"语义缓存：{stats['size']} 条，精确命中 {stats['exact_hits']} 次 / "
-            f"语义命中 {stats['semantic_hits']} 次 / 未命中 {stats['misses']} 次，"
+            f"语义命中 {stats['semantic_hits']} 次 / 警告区间 {stats['warns']} 次 / "
+            f"未命中 {stats['misses']} 次，"
             f"总命中率 {stats['hit_rate']:.1%}，语义命中占全部命中的 "
             f"{stats['semantic_share']:.1%}")
 
@@ -566,6 +638,31 @@ def demo() -> None:
           "它只保证「不知道就不借答案」；漏命中只花一次评分的钱，"
           "错命中赔一个错答案")
     print("── 7. 账本（含第 6 段之后）──")
+    print("  " + format_semantic_stats(sem.stats()))
+    print("── 8. 新区间（迭代 37）：改写幅度大了，落进警告区间 ──")
+    trimmed = dict(base, description=(
+        "Backend engineer, distributed systems, Java, AWS, Kafka event "
+        "streaming, REST API design. Sponsorship available for work "
+        "authorization. Join a small team building reliable backend "
+        "services."))
+    sim8 = cosine_similarity(tf_vector(canonical_job_text(base)),
+                             tf_vector(canonical_job_text(trimmed)))
+    # 只调一次 lookup（多调一次 warns 计数会翻倍）：它返回候选结论，
+    # 下面三步就是 cached_score_job_semantic 的 warn 分支在做的事——
+    # 候选只看不用、重新评分、新结论存回去。注意用 score_job（不是
+    # counting_scorer 本身）：heuristic_scorer 返回的是 dict，score_job
+    # 才把它包成 MatchResult。
+    kind8, cand8, s8 = sem.lookup(trimmed, prefs, now=t0 + 5)
+    r8 = score_job(trimmed, prefs, scorer=counting_scorer)
+    sem.put(trimmed, prefs, r8, now=t0 + 5)
+    print(f"  两版 JD 余弦相似度 {sim8:.3f}——在警告区间 [0.85, 0.90) 内，"
+          f"lookup kind={kind8} score={s8}")
+    print(f"  候选结论是 {cand8.verdict} {cand8.confidence}，但我们不直接用它："
+          f"重新评分 verdict={r8.verdict} confidence={r8.confidence} "
+          f"| 评分器 {calls['n']} 次（警告区间和 miss 一样花钱，买的是可复核）")
+    print(f"  这次候选和重评答案一致——但下一次可能不一致，警告区间就是"
+          f"为「不一致的那一次」留的纸面记录")
+    print("── 9. 账本（含第 8 段之后）──")
     print("  " + format_semantic_stats(sem.stats()))
 
 

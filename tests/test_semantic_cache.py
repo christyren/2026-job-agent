@@ -38,6 +38,24 @@ REWORDED = dict(BASE, description=(
     "with event streaming via Kafka and REST API design. Sponsorship "
     "available for work authorization."))
 
+# Iteration 37: heavily trimmed repost -- same decisive facts (Java,
+# AWS, Kafka, REST API, sponsorship, long description), but so much
+# wording changed that cosine lands in the warn band [0.85, 0.90).
+TRIMMED = dict(BASE, description=(
+    "Backend engineer, distributed systems, Java, AWS, Kafka event "
+    "streaming, REST API design. Sponsorship available for work "
+    "authorization. Join a small team building reliable backend "
+    "services."))
+
+# Same decisive facts again, but reworded so far (0.73) that it falls
+# below even the warn floor -- a plain miss, not even interesting.
+HEAVILY_REWORDED = dict(BASE, description=(
+    "Backend engineer to develop distributed systems using Java on AWS, "
+    "with event streaming via Kafka and REST API design. Sponsorship "
+    "available for work authorization. You will own services end to "
+    "end, mentor teammates, and ship reliable software for customers "
+    "around the world."))
+
 # Same words, but the sponsorship sentence is GONE -- the decisive fact
 # changed while the text stayed ~0.91 similar.
 NO_SPONSORSHIP = dict(BASE, description=(
@@ -160,11 +178,21 @@ class TestSemanticLookup(unittest.TestCase):
         self.assertEqual(calls, 1)
 
     def test_threshold_is_a_dial(self):
-        """The same reworded pair hits at 0.90 and misses at 0.95."""
+        """The same reworded pair hits at 0.90 and warns at 0.95.
+
+        Iteration 37 changed this test's expectation on purpose: at
+        threshold 0.95 the 0.914 pair used to be a plain fresh miss;
+        now it lands in the warn band [0.85, 0.95) -- flagged, not
+        served, and the scorer still runs (calls == 1).
+        """
         sem_strict = SemanticCache(threshold=0.95)
         _score(BASE, PREFS, sem_strict, now=self.t0)
-        _, kind, _, _ = _score(REWORDED, PREFS, sem_strict, now=self.t0 + 1)
-        self.assertEqual(kind, "fresh")
+        _, kind, score, calls = _score(REWORDED, PREFS, sem_strict,
+                                       now=self.t0 + 1)
+        self.assertEqual(kind, "warn")
+        self.assertGreaterEqual(score, 0.85)
+        self.assertLess(score, 0.95)
+        self.assertEqual(calls, 1)  # re-scored: a warn never serves
 
     def test_empty_description_never_semantic_hits(self):
         empty = dict(BASE, description="")
@@ -187,6 +215,84 @@ class TestSemanticLookup(unittest.TestCase):
     def test_invalid_threshold_rejected(self):
         with self.assertRaises(ValueError):
             SemanticCache(threshold=1.5)
+
+
+class TestWarnBand(unittest.TestCase):
+    """Iteration 37: similarities in [0.85, 0.90) are flagged, not served."""
+
+    def setUp(self):
+        self.sem = SemanticCache(threshold=0.90, warn_threshold=0.85)
+        self.t0 = 1000.0
+        _, kind, _, _ = _score(BASE, PREFS, self.sem, now=self.t0)
+        self.assertEqual(kind, "fresh")
+
+    def test_trimmed_repost_lands_in_warn_band(self):
+        sim = cosine_similarity(tf_vector(canonical_job_text(BASE)),
+                                tf_vector(canonical_job_text(TRIMMED)))
+        self.assertGreaterEqual(sim, 0.85)
+        self.assertLess(sim, 0.90)  # the pair is built to sit in the band
+        self.assertEqual(decisive_flags(TRIMMED), decisive_flags(BASE))
+
+    def test_warn_flags_candidate_but_does_not_serve_it(self):
+        kind, cand, score = self.sem.lookup(TRIMMED, PREFS, now=self.t0 + 1)
+        self.assertEqual(kind, "warn")
+        self.assertGreaterEqual(score, 0.85)
+        self.assertLess(score, 0.90)
+        self.assertEqual(cand.verdict, "match")  # the candidate is visible...
+        # ...but cached_score_job_semantic pays for a fresh score anyway:
+        result, kind2, score2, calls = _score(TRIMMED, PREFS, self.sem,
+                                              now=self.t0 + 2)
+        self.assertEqual(kind2, "warn")
+        self.assertEqual(score2, score)
+        self.assertEqual(calls, 1)  # scorer ran: a warn costs like a miss
+        self.assertEqual(result.verdict, "match")
+        self.assertEqual(result.confidence, 0.95)  # fresh verdict, not borrowed
+        # The fresh verdict is now stored: the same wording exact-hits.
+        _, kind3, _, calls3 = _score(TRIMMED, PREFS, self.sem,
+                                     now=self.t0 + 3)
+        self.assertEqual(kind3, "exact")
+        self.assertEqual(calls3, 0)
+
+    def test_below_warn_floor_is_plain_miss(self):
+        sim = cosine_similarity(tf_vector(canonical_job_text(BASE)),
+                                tf_vector(canonical_job_text(HEAVILY_REWORDED)))
+        self.assertLess(sim, 0.85)
+        kind, cand, score = self.sem.lookup(HEAVILY_REWORDED, PREFS,
+                                            now=self.t0 + 1)
+        self.assertIsNone(kind)
+        self.assertIsNone(cand)
+        self.assertLess(score, 0.85)
+        _, kind2, _, calls = _score(HEAVILY_REWORDED, PREFS, self.sem,
+                                    now=self.t0 + 2)
+        self.assertEqual(kind2, "fresh")
+        self.assertEqual(calls, 1)
+
+    def test_warn_still_requires_guards(self):
+        """Same warn-band wording, but salary changed: plain miss, no warn."""
+        cheaper = dict(TRIMMED, base_salary_usd=140000)
+        kind, cand, score = self.sem.lookup(cheaper, PREFS, now=self.t0 + 1)
+        self.assertIsNone(kind)  # non-text snapshot differs -> no candidate
+        self.assertIsNone(cand)
+
+    def test_invalid_warn_threshold_rejected(self):
+        with self.assertRaises(ValueError):  # warn must be BELOW threshold
+            SemanticCache(threshold=0.90, warn_threshold=0.90)
+        with self.assertRaises(ValueError):  # warn above threshold
+            SemanticCache(threshold=0.90, warn_threshold=0.95)
+        with self.assertRaises(ValueError):  # warn below zero
+            SemanticCache(threshold=0.90, warn_threshold=-0.1)
+
+    def test_stats_count_warns_and_exclude_them_from_savings(self):
+        _score(TRIMMED, PREFS, self.sem, now=self.t0 + 1)  # warn
+        stats = self.sem.stats()
+        self.assertEqual(stats["warns"], 1)
+        self.assertEqual(stats["semantic_hits"], 0)
+        self.assertEqual(stats["exact_hits"], 0)
+        # misses == 1: only the setUp seed. A warn is NOT a miss and
+        # NOT a hit -- it is a third outcome with its own counter.
+        self.assertEqual(stats["misses"], 1)
+        combined = self.sem.combined_stats()
+        self.assertEqual(combined["calls_saved"], 0)  # warns save nothing
 
 
 class TestSkillTerms(unittest.TestCase):

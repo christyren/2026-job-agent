@@ -101,6 +101,12 @@ def score_jobs(source: str = "eval") -> dict:
     the combined three-level stats (exact_hits / semantic_hits /
     misses / hit_rate / semantic_share / calls_saved / est_usd_saved).
     The eval path still bypasses every cache, semantic included.
+    Iteration 37: a fourth kind, "warn" -- a candidate sat in the
+    warn band [0.85, 0.90) and was NOT served; the scorer ran and the
+    row carries the fresh verdict plus the near-match similarity, so
+    a human can review it. cached=True means kind in ("exact",
+    "semantic") only: a warn row PAID for its score, so it must not
+    count as cached (and calls_saved must not include it).
     Nothing here ever submits an application; needs_review means a human decides.
     """
     from collections import Counter
@@ -134,7 +140,11 @@ def score_jobs(source: str = "eval") -> dict:
             rows.append({"id": j.get("id"), "company": j.get("company"),
                          "kind": kind,
                          "similarity": score if kind != "fresh" else None,
-                         "cached": kind != "fresh", **result.to_dict()})
+                         # Iteration 37: a warn row PAID for a fresh
+                         # score, so it is not cached -- the old
+                         # "kind != fresh" test would have counted it.
+                         "cached": kind in ("exact", "semantic"),
+                         **result.to_dict()})
         # Iteration 32 write-through: verdicts computed in this process
         # are still hits in the next one (data/cache.json, atomic save).
         # The semantic index rides in the same file (meta per entry).

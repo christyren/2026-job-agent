@@ -79,9 +79,18 @@ print(cache.stats())        # hits / misses / hit_rate / evictions / expired
 - **已知的代价，写在明处**：护栏会**多拒**——词表不知道的真同义词（"RESTful API" 对 "REST API"）会被拒绝、重新评分。这是故意的取舍：漏命中只花一次评分的钱（约 $0.011），错命中赔一个错答案；而且词表是可编辑的清单，发现一个真同义词就加一条，比放宽阈值安全。旧条目（迭代 34–35，flags 里没有 "skills"）永远语义匹配不上——精确命中照常，和迭代 34 的无 meta 旧条目同一条保守退化。
 - **验证**：单元测试 **391 个全部通过**（原 380 + 新 11：词提取 7、护栏 4）；评分 eval 10/10、batch eval 10/10、材料 eval 不变（cheap 70% / mid 85% / strong 100%）、planner eval 7/7、decisions 3/3、checker 8/8；工具层 `score_jobs('store')` 未改——flags 比较在 lookup 内部，工具自动继承新护栏。
 
+## 迭代 37（2026-12-13）：警告区间（Warn Band）
+
+- **问题**：阈值 0.90 是一条硬线——0.91 直接发旧答案，0.89 悄悄重新评分。0.89 那个 case 里，旧答案很可能就是对的，但系统既不告诉你它曾经存在、也不留记录：下次调阈值时，你没有任何数据判断「0.87 到底安不安全」。阈值调参最缺的就是这一段的样本。
+- **做法**：`SemanticCache` 多一个 `warn_threshold=0.85`（必须满足 `0 ≤ warn < threshold`，否则构造时报错）。lookup 的顺序变成四档：精确命中 → 语义命中（≥0.90）→ **警告区间（[0.85, 0.90)，kind="warn"）** → 未命中。warn 只在**全部护栏都已通过**的前提下触发——同公司、非文本快照一致、决定性 flags 一致；护栏没过的近 miss 还是 plain miss，绝不进警告区间（护栏管「能不能信」，警告区间管「够不够把握」，两件事别混）。warn 返回候选结论给调用方看，但 `cached_score_job_semantic` **不直接用它**：重新评分、返回新结论、kind 记成 "warn"，让工具行上写明「这里有个近似命中、我们没信它、请人复核」。
+- **三处容易错的账**：① warn **不刷新 LRU 位置**（它不是一次使用）、② warn **不计入 calls_saved**（这次花了钱，省下的调用数是 0——`combined_stats()` 只数 exact + semantic）、③ 工具层 `score_jobs` 的 `cached` 字段原来是 `kind != "fresh"`，warn 行会被误算成已缓存，已改成 `kind in ("exact", "semantic")`。这三处都是「数字说谎」的坑：一个 warn 若被算成命中，省钱数字和命中率就都虚高了。
+- **demo 第 8 段**：把原版 JD 大幅精简改写（同义技能词、sponsorship、长描述都在），余弦相似度 **0.895**——落在 [0.85, 0.90) 内，kind=warn；候选结论 match 0.95 可见、但不用，重新评分 verdict=match confidence=0.95，评分器多跑 1 次。这次候选和重评答案一致——但下一次可能不一致，警告区间就是为「不一致的那一次」留的纸面记录：相似度、候选结论、新结论都在行上，调阈值时可以数「warn 里候选错了几回」，而不是凭感觉。
+- **验证**：单元测试 **397 个全部通过**（原 391 + 新 6：warn 触发与不服务、低于下限是 plain miss、warn 仍需护栏、warn 阈值校验、warn 计数与省钱排除）；迭代 34 的旧测试 `test_threshold_is_a_dial` 的期望有意改了：阈值 0.95 时 0.914 的重贴对子原来是 fresh miss，现在是 warn——行为变了，测试必须跟着变，这正是测试存在的意义。评分 eval 10/10、batch eval 10/10 其余 eval 不变。
+
 ## 参考
 - 文章：Atomic File Writes in Scripts: The Tempfile, fsync, Rename Pattern（bigiron.cc）——临时文件 + fsync + rename 三步、为什么临时文件必须和目标在同一目录（跨文件系统 rename 不原子）、close() 不等于落盘：https://www.bigiron.cc/guides/atomic-file-writes-in-scripts-tempfile-rename-fsync
 - LangChain 官方文档：LLM Caching（把模型调用结果按 prompt 缓存，同一招换了个名字）：https://python.langchain.com/docs/how_to/chat_model_caching/
 - Semantic Caching for LLM Applications: How I Cut Our API Bill by 60%（kkit.dev）：精确缓存 vs 语义缓存、相似度阈值怎么调（太高没命中、太低答错）、失效的三条触发条件（知识库变了 / 模型换了 / 时间敏感信息过期）：https://kkit.dev/blog/semantic-caching-llm-applications
 - 文章：LLM Semantic Caching: Stop Paying Twice（SumGuy）——亲手搭一个 45 行语义缓存 + 实测两组分数：paraphrase 组 0.903–0.964、near-miss 组 0.685–0.899，两组只差零点零几；LiteLLM 示例阈值 0.8 会把 6 个 near-miss 全放进来——阈值必须在自己的流量上调：https://sumguy.com/llm-semantic-caching/
 - 文章：Semantic Caching for LLM Apps: How It Works, How It Breaks（DragonflyDB，2026-12）——实测 120 对提示：意思相反的对子相似度中位数 0.94，比真正复述的 0.80 还高，0.85 阈值下 90% 的否定句和 70% 的改数字句都会被错命中；十行数字/日期检查能拦住全部改数字错误、租户过滤能隔开租户，但没有便宜护栏能拦住否定——和今天「相似度量的是词重叠、结论依赖的是哪些词变了」是同一结论：https://www.dragonflydb.io/guides/semantic-caching-for-llm-apps
+- 文章：Semantic LLM Caching: Cut Cost Without Wrong Answers（explainx.ai）——两级架构（精确哈希 → 语义近命中 → 未命中）+ 安全合规一节：**相似度落在 warn band 与 accept threshold 之间的进人工复核队列**、每小时插 canary 提示测漂移、审计日志记 prompt 哈希/近邻 ID/相似度/人工覆盖标志；另有一条可直接用的口径：没有放之四海皆准的阈值，从 0.92 附近保守起步，只在人工复核认可错误率后才往下调——和今天 [0.85, 0.90) 警告区间是同一设计：https://explainx.ai/blog/semantic-caching-llm-apps-cost-latency-guide-2026
