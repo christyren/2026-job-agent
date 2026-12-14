@@ -101,6 +101,21 @@ The band only fires when ALL the guards already pass (same company,
 same non-text snapshot, same decisive flags): a near-miss that
 fails a guard is a plain miss, never a warn -- the guards decide
 TRUST, the band decides CONFIDENCE.
+
+Iteration 38 (2026-12-14) -- warn ledger + calibration, and the
+title guard it found. Every warn now appends a ledger event
+(similarity, candidate verdict/confidence, fresh verdict/confidence,
+agree?) so "was the candidate right?" is countable, not anecdotal.
+Running the calibration pairs (job_agent/cache_calibration.py)
+exposed a guard hole no threshold can fix: changing ONLY the title
+"Backend Engineer" -> "Platform Engineer" keeps cosine at 0.953
+(the description is untouched) but flips the verdict match ->
+no_match, because the scorer's fit reads the title. The wrong pairs
+were the MOST similar pairs in the set, so raising the threshold
+made the false-hit rate worse, not better. Fix: decisive_flags gains
+"title_role" + "target_title" -- the title facts the scorer reads.
+Old entries (flags without them) can never semantic-match again,
+same conservative degradation as iterations 34/36/37.
 """
 from __future__ import annotations
 
@@ -258,6 +273,36 @@ def canonical_job_text(job: dict) -> str:
     return _norm_text(f"{job.get('title', '')} {job.get('description', '')}")
 
 
+_TARGET_TITLE_KEYWORDS = ("backend", "software engineer ii", "sde2",
+                          "sde ii", "software engineer, backend")
+
+
+def title_facts(job: dict) -> dict:
+    """The title facts the scorer reads (iteration 38).
+
+    Mirrors scoring.py: hard_filter infers role_type from the title
+    (frontend/mobile/data-science -> excluded) and heuristic_scorer
+    gives +0.55 fit when the title hits a target keyword. The title
+    is excluded from the non-text snapshot (it is text), so without
+    these flags a title-only change sails through every guard at
+    cosine 0.953 while flipping the verdict.
+    """
+    explicit = str(job.get("role_type") or "").strip().lower()
+    title = str(job.get("title", "")).lower()
+    if explicit:
+        role = explicit
+    elif "frontend" in title or "front-end" in title or "front end" in title:
+        role = "frontend-only"
+    elif "ios" in title or "android" in title or "mobile" in title:
+        role = "mobile-only"
+    elif "data scientist" in title or "data science" in title:
+        role = "data-science-only"
+    else:
+        role = "backend"
+    return {"title_role": role,
+            "target_title": any(kw in title for kw in _TARGET_TITLE_KEYWORDS)}
+
+
 def decisive_flags(job: dict) -> dict:
     """The scoring inputs a bag of words cannot see.
 
@@ -289,6 +334,7 @@ def decisive_flags(job: dict) -> dict:
         "sponsorship_mentioned": bool(_SPONSORSHIP_RE.search(text)),
         "long_description": len(str(job.get("description", ""))) >= 80,
         "skills": sorted(skill_terms(text)),
+        **title_facts(job),  # iteration 38: title_role + target_title
     }
 
 
@@ -355,6 +401,10 @@ class SemanticCache:
         self.semantic_hits = 0
         self.warns = 0
         self.misses = 0
+        # Iteration 38: one event per warn -- similarity, candidate,
+        # fresh, agree. Session state like the counters (not truth:
+        # losing it loses tuning data, never a verdict).
+        self.warn_ledger: list[dict] = []
 
     # -- write -----------------------------------------------------------
     def put(self, job: dict, prefs: dict | None, result,
@@ -435,6 +485,10 @@ class SemanticCache:
             "exact_hits": self.exact_hits,
             "semantic_hits": self.semantic_hits,
             "warns": self.warns,
+            "warn_candidate_agreed": sum(
+                1 for e in self.warn_ledger if e["agree"]),
+            "warn_candidate_disagreed": sum(
+                1 for e in self.warn_ledger if not e["agree"]),
             "misses": self.misses,
             "hit_rate": round((self.exact_hits + self.semantic_hits) / total, 3)
             if total else 0.0,
@@ -501,6 +555,20 @@ def cached_score_job_semantic(job: dict, prefs: dict, scorer,
         # wording becomes a second index entry), and keep kind="warn"
         # so the row is visible as a near-match, not a plain fresh.
         fresh = score_job(job, prefs, scorer=scorer)
+        # Ledger (iteration 38): candidate vs fresh, so the warn band
+        # accumulates labelled samples for threshold calibration.
+        # Agree means verdict AND confidence both match -- serving the
+        # candidate would have been indistinguishable from re-scoring.
+        sem_cache.warn_ledger.append({
+            "similarity": score,
+            "company": job.get("company", ""),
+            "candidate_verdict": result.verdict,
+            "candidate_confidence": result.confidence,
+            "fresh_verdict": fresh.verdict,
+            "fresh_confidence": fresh.confidence,
+            "agree": (result.verdict == fresh.verdict
+                      and result.confidence == fresh.confidence),
+        })
         sem_cache.put(job, prefs, fresh, scorer_version=scorer_version,
                       now=now)
         return fresh, "warn", score
@@ -645,24 +713,28 @@ def demo() -> None:
         "streaming, REST API design. Sponsorship available for work "
         "authorization. Join a small team building reliable backend "
         "services."))
-    sim8 = cosine_similarity(tf_vector(canonical_job_text(base)),
-                             tf_vector(canonical_job_text(trimmed)))
-    # 只调一次 lookup（多调一次 warns 计数会翻倍）：它返回候选结论，
-    # 下面三步就是 cached_score_job_semantic 的 warn 分支在做的事——
-    # 候选只看不用、重新评分、新结论存回去。注意用 score_job（不是
-    # counting_scorer 本身）：heuristic_scorer 返回的是 dict，score_job
-    # 才把它包成 MatchResult。
-    kind8, cand8, s8 = sem.lookup(trimmed, prefs, now=t0 + 5)
-    r8 = score_job(trimmed, prefs, scorer=counting_scorer)
-    sem.put(trimmed, prefs, r8, now=t0 + 5)
-    print(f"  两版 JD 余弦相似度 {sim8:.3f}——在警告区间 [0.85, 0.90) 内，"
-          f"lookup kind={kind8} score={s8}")
-    print(f"  候选结论是 {cand8.verdict} {cand8.confidence}，但我们不直接用它："
+    r8, kind8, s8 = cached_score_job_semantic(
+        trimmed, prefs, counting_scorer, sem, now=t0 + 5)
+    event = sem.warn_ledger[-1]  # 迭代 38：warn 账本自动记了一行
+    print(f"  两版 JD 余弦相似度 {s8:.3f}——在警告区间 [0.85, 0.90) 内，"
+          f"kind={kind8}")
+    print(f"  候选结论是 {event['candidate_verdict']} "
+          f"{event['candidate_confidence']}，但我们不直接用它："
           f"重新评分 verdict={r8.verdict} confidence={r8.confidence} "
           f"| 评分器 {calls['n']} 次（警告区间和 miss 一样花钱，买的是可复核）")
-    print(f"  这次候选和重评答案一致——但下一次可能不一致，警告区间就是"
-          f"为「不一致的那一次」留的纸面记录")
-    print("── 9. 账本（含第 8 段之后）──")
+    print(f"  warn 账本记下：agree={event['agree']}——攒够这样的样本，"
+          f"才能数「警告区间里候选错了几回」，再决定 0.90 挪不挪")
+    print("── 9. 新陷阱（迭代 38 校准发现）：只改标题 ──")
+    retitled = dict(base, title="Platform Engineer")
+    sim10 = cosine_similarity(tf_vector(canonical_job_text(base)),
+                              tf_vector(canonical_job_text(retitled)))
+    r10, kind10, _ = cached_score_job_semantic(
+        retitled, prefs, counting_scorer, sem, now=t0 + 6)
+    print(f"  Backend Engineer → Platform Engineer，正文一字未改，"
+          f"相似度 {sim10:.3f}，但 kind={kind10}，重新评分 "
+          f"verdict={r10.verdict}——标题是评分器读的决定性事实，"
+          f"迭代 38 已进 decisive_flags，阈值再高也拦不住它、护栏能")
+    print("── 10. 账本（含第 8、9 段之后）──")
     print("  " + format_semantic_stats(sem.stats()))
 
 
