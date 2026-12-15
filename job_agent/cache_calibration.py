@@ -33,6 +33,14 @@ Concepts:
   (rule of three). "No observed error" is not "safe"; the
   recommendation keeps 0.90 until the ledger holds enough samples
   (MIN_SAMPLES_TO_LOOSEN) with zero disagreements.
+
+Iteration 39 (2026-12-15): recommend_from_ledger() applies the same
+rule to the REAL accumulated warn samples (data/warn_ledger.jsonl,
+now persisted across restarts), filtered to one scorer version and
+the current warn band -- samples are only evidence under the
+conditions stamped on them. The labelled pairs above stay the
+regression set; the ledger is the production evidence. main() prints
+both, so "how close are we to 30 clean samples" is one command.
 """
 from __future__ import annotations
 
@@ -40,7 +48,14 @@ import json
 import math
 from pathlib import Path
 
+from job_agent.cache import DEFAULT_SCORER_VERSION
 from job_agent.scoring import heuristic_scorer, score_job
+from job_agent.warn_ledger import (
+    DEFAULT_WARN_LEDGER_PATH,
+    format_ledger_summary,
+    ledger_summary,
+    load_warn_events,
+)
 from job_agent.semantic_cache import (
     DEFAULT_SEMANTIC_THRESHOLD,
     DEFAULT_WARN_THRESHOLD,
@@ -126,6 +141,29 @@ def false_hit_upper_bound(wrong: int, n: int, confidence: float = 0.95) -> float
     return round(1.0 - (1.0 - confidence) ** (1.0 / n), 3)
 
 
+def _recommend_from_counts(samples: int, wrong: int,
+                           current: float) -> dict:
+    """The keep/loosen rule itself, shared by pairs and ledger."""
+    upper = false_hit_upper_bound(wrong, samples)
+    if wrong:
+        action = "keep"
+        why = (f"warn band holds {wrong} wrong candidate(s) -- "
+               f"loosening would serve them")
+    elif samples < MIN_SAMPLES_TO_LOOSEN:
+        action = "keep"
+        why = (f"warn band: {samples} samples, 0 wrong -- but the "
+               f"95% upper bound on the false-hit rate is still "
+               f"{upper:.0%}; need {MIN_SAMPLES_TO_LOOSEN} clean samples "
+               f"before loosening")
+    else:
+        action = "consider_loosening"
+        why = (f"{samples} clean warn samples, 0 wrong, "
+               f"95% upper bound {upper:.0%}")
+    return {"action": action, "threshold": current,
+            "warn_samples": samples, "warn_wrong": wrong,
+            "false_hit_upper_bound_95": upper, "why": why}
+
+
 def recommend(rows: list[dict],
               current: float = DEFAULT_SEMANTIC_THRESHOLD,
               warn_floor: float = DEFAULT_WARN_THRESHOLD) -> dict:
@@ -133,24 +171,26 @@ def recommend(rows: list[dict],
     warn_rows = [r for r in rows if r["guards_pass"]
                  and warn_floor <= r["similarity"] < current]
     wrong = sum(1 for r in warn_rows if not r["candidate_correct"])
-    upper = false_hit_upper_bound(wrong, len(warn_rows))
-    if wrong:
-        action = "keep"
-        why = (f"warn band holds {wrong} wrong candidate(s) -- "
-               f"loosening would serve them")
-    elif len(warn_rows) < MIN_SAMPLES_TO_LOOSEN:
-        action = "keep"
-        why = (f"warn band: {len(warn_rows)} samples, 0 wrong -- but the "
-               f"95% upper bound on the false-hit rate is still "
-               f"{upper:.0%}; need {MIN_SAMPLES_TO_LOOSEN} clean samples "
-               f"before loosening")
-    else:
-        action = "consider_loosening"
-        why = (f"{len(warn_rows)} clean warn samples, 0 wrong, "
-               f"95% upper bound {upper:.0%}")
-    return {"action": action, "threshold": current,
-            "warn_samples": len(warn_rows), "warn_wrong": wrong,
-            "false_hit_upper_bound_95": upper, "why": why}
+    return _recommend_from_counts(len(warn_rows), wrong, current)
+
+
+def recommend_from_ledger(events: list[dict],
+                          current: float = DEFAULT_SEMANTIC_THRESHOLD,
+                          warn_floor: float = DEFAULT_WARN_THRESHOLD,
+                          scorer_version: str = DEFAULT_SCORER_VERSION
+                          ) -> dict:
+    """Same rule, on real accumulated warn samples (iteration 39).
+
+    Filtered to the current scorer version and warn band: a sample
+    stamped heuristic-v1 is not evidence about a future scorer, and
+    loosening is a claim about THIS band under THIS scorer.
+    """
+    summary = ledger_summary(events, scorer_version=scorer_version,
+                             warn_floor=warn_floor, threshold=current)
+    rec = _recommend_from_counts(summary["samples"],
+                                 summary["disagreed"], current)
+    rec["scorer_version"] = scorer_version
+    return rec
 
 
 def format_calibration(rows: list[dict]) -> str:
@@ -177,6 +217,19 @@ def format_calibration(rows: list[dict]) -> str:
 
 def main() -> None:
     print(format_calibration(run_calibration()))
+    events, report = load_warn_events(DEFAULT_WARN_LEDGER_PATH)
+    print()
+    if report["missing"]:
+        print("real warn ledger: no samples yet "
+              "(data/warn_ledger.jsonl is created by the first warn)")
+    else:
+        summary = ledger_summary(
+            events, scorer_version=DEFAULT_SCORER_VERSION,
+            warn_floor=DEFAULT_WARN_THRESHOLD,
+            threshold=DEFAULT_SEMANTIC_THRESHOLD)
+        rec = recommend_from_ledger(events)
+        print("real " + format_ledger_summary(summary, report)
+              + f" -- {rec['action']}: {rec['why']}")
 
 
 if __name__ == "__main__":

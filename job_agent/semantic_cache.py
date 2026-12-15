@@ -116,6 +116,19 @@ made the false-hit rate worse, not better. Fix: decisive_flags gains
 "title_role" + "target_title" -- the title facts the scorer reads.
 Old entries (flags without them) can never semantic-match again,
 same conservative degradation as iterations 34/36/37.
+
+Iteration 39 (2026-12-15) -- the warn ledger goes to disk. Iteration
+38's ledger was session state, so the "30 clean samples" clock reset
+on every restart and could never be reached. Now SemanticCache takes
+an optional warn_ledger_path: existing events load at construction
+(stats survive the restart; hit counters still reset -- they are
+session statistics, samples are observations), and every new warn is
+appended to data/warn_ledger.jsonl and fsynced before the score
+returns. The file is append-only JSONL (WAL shape) because a warn
+event is truth-like -- an observation that cannot be recomputed --
+unlike data/cache.json, which is derived and may fail soft to empty.
+See job_agent/warn_ledger.py for the full reasoning. No path given =
+session-only ledger, exactly iteration 38 behaviour (tests, demo).
 """
 from __future__ import annotations
 
@@ -134,6 +147,12 @@ from job_agent.cache import (
     _norm_text,
 )
 from job_agent.scoring import score_job
+from job_agent.warn_ledger import (
+    DEFAULT_WARN_LEDGER_PATH,
+    append_warn_event,
+    load_warn_events,
+    make_warn_event,
+)
 
 # Starting point from the references (production semantic caches
 # typically run 0.90-0.95). Tune on your own traffic, not on a blog.
@@ -386,7 +405,8 @@ class SemanticCache:
     def __init__(self, cache: ResultCache | None = None,
                  threshold: float = DEFAULT_SEMANTIC_THRESHOLD,
                  warn_threshold: float = DEFAULT_WARN_THRESHOLD,
-                 vectorize=tf_vector):
+                 vectorize=tf_vector,
+                 warn_ledger_path=None):
         if not 0.0 <= threshold <= 1.0:
             raise ValueError(f"threshold must be in [0, 1], got {threshold}")
         if not 0.0 <= warn_threshold < threshold:
@@ -402,9 +422,34 @@ class SemanticCache:
         self.warns = 0
         self.misses = 0
         # Iteration 38: one event per warn -- similarity, candidate,
-        # fresh, agree. Session state like the counters (not truth:
-        # losing it loses tuning data, never a verdict).
+        # fresh, agree. Iteration 39: with a warn_ledger_path the
+        # events are loaded from disk here and appended back on every
+        # warn, so samples survive restarts. Losing them would lose
+        # tuning evidence that cannot be recomputed -- unlike the
+        # counters above, which are session statistics and reset.
+        self.warn_ledger_path = warn_ledger_path
         self.warn_ledger: list[dict] = []
+        self.warn_ledger_report: dict = {}
+        if warn_ledger_path is not None:
+            self.warn_ledger, self.warn_ledger_report = load_warn_events(
+                warn_ledger_path)
+        self._warn_event_ids = {e["event_id"] for e in self.warn_ledger}
+
+    def record_warn(self, event: dict) -> bool:
+        """Record one warn event in memory and (if configured) on disk.
+
+        Returns False when this exact observation is already recorded:
+        a retry or replay must not mint a second "independent" sample
+        toward the 30-clean-samples rule. Disk first, then memory --
+        if the append fails, the event is not counted anywhere.
+        """
+        if event["event_id"] in self._warn_event_ids:
+            return False
+        if self.warn_ledger_path is not None:
+            append_warn_event(self.warn_ledger_path, event)
+        self.warn_ledger.append(event)
+        self._warn_event_ids.add(event["event_id"])
+        return True
 
     # -- write -----------------------------------------------------------
     def put(self, job: dict, prefs: dict | None, result,
@@ -489,6 +534,8 @@ class SemanticCache:
                 1 for e in self.warn_ledger if e["agree"]),
             "warn_candidate_disagreed": sum(
                 1 for e in self.warn_ledger if not e["agree"]),
+            "warn_ledger_samples": len(self.warn_ledger),
+            "warn_ledger_persisted": self.warn_ledger_path is not None,
             "misses": self.misses,
             "hit_rate": round((self.exact_hits + self.semantic_hits) / total, 3)
             if total else 0.0,
@@ -555,20 +602,16 @@ def cached_score_job_semantic(job: dict, prefs: dict, scorer,
         # wording becomes a second index entry), and keep kind="warn"
         # so the row is visible as a near-match, not a plain fresh.
         fresh = score_job(job, prefs, scorer=scorer)
-        # Ledger (iteration 38): candidate vs fresh, so the warn band
-        # accumulates labelled samples for threshold calibration.
-        # Agree means verdict AND confidence both match -- serving the
-        # candidate would have been indistinguishable from re-scoring.
-        sem_cache.warn_ledger.append({
-            "similarity": score,
-            "company": job.get("company", ""),
-            "candidate_verdict": result.verdict,
-            "candidate_confidence": result.confidence,
-            "fresh_verdict": fresh.verdict,
-            "fresh_confidence": fresh.confidence,
-            "agree": (result.verdict == fresh.verdict
-                      and result.confidence == fresh.confidence),
-        })
+        # Ledger (iterations 38-39): candidate vs fresh, stamped with
+        # the scorer version and thresholds in force, appended to disk
+        # when a ledger path is configured. The sample is recorded
+        # BEFORE the fresh verdict is stored: the observation is the
+        # thing that cannot be recomputed later.
+        sem_cache.record_warn(make_warn_event(
+            job, score, result, fresh,
+            scorer_version=scorer_version,
+            threshold=sem_cache.threshold if threshold is None else threshold,
+            warn_threshold=sem_cache.warn_threshold, now=now))
         sem_cache.put(job, prefs, fresh, scorer_version=scorer_version,
                       now=now)
         return fresh, "warn", score
@@ -609,7 +652,11 @@ def get_shared_semantic_cache() -> SemanticCache:
     global _SHARED_SEMANTIC_CACHE
     shared = get_shared_cache()
     if _SHARED_SEMANTIC_CACHE is None or _SHARED_SEMANTIC_CACHE.cache is not shared:
-        _SHARED_SEMANTIC_CACHE = SemanticCache(cache=shared)
+        # Iteration 39: the shared wrapper persists warn samples to
+        # the real ledger; a re-wrap reloads them from disk, so the
+        # sample count survives even though counters restart.
+        _SHARED_SEMANTIC_CACHE = SemanticCache(
+            cache=shared, warn_ledger_path=DEFAULT_WARN_LEDGER_PATH)
     return _SHARED_SEMANTIC_CACHE
 
 
@@ -736,6 +783,39 @@ def demo() -> None:
           f"迭代 38 已进 decisive_flags，阈值再高也拦不住它、护栏能")
     print("── 10. 账本（含第 8、9 段之后）──")
     print("  " + format_semantic_stats(sem.stats()))
+    print("── 11. 新落盘（迭代 39）：warn 账本活过重启 ──")
+    import tempfile
+    from pathlib import Path as _Path
+
+    from job_agent.warn_ledger import format_ledger_summary, ledger_summary
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ledger_path = _Path(tmpdir) / "warn_ledger.jsonl"
+        sem_disk = SemanticCache(threshold=0.90,
+                                 warn_ledger_path=ledger_path)
+        cached_score_job_semantic(base, prefs, counting_scorer, sem_disk,
+                                  now=t0 + 7)
+        _r, kind11, s11 = cached_score_job_semantic(
+            trimmed, prefs, counting_scorer, sem_disk, now=t0 + 8)
+        print(f"  第一次进程：trimmed 重贴 kind={kind11} score={s11:.3f}，"
+              f"账本样本 {sem_disk.stats()['warn_ledger_samples']} 条，"
+              f"已追加落盘 {ledger_path.name}")
+        # Simulate a restart: brand-new wrapper, same ledger file.
+        sem_restarted = SemanticCache(threshold=0.90,
+                                      warn_ledger_path=ledger_path)
+        st = sem_restarted.stats()
+        print(f"  重启后：命中计数器清零（warns={st['warns']}），但账本样本"
+              f"还在（{st['warn_ledger_samples']} 条，候选对 "
+              f"{st['warn_candidate_agreed']} 条）——计数器是会话统计，"
+              f"样本是观测，两种数据的寿命不同")
+        # Simulate a crash mid-append: half a JSON line at the tail.
+        with open(ledger_path, "a", encoding="utf-8") as f:
+            f.write('{"format": "job-agent-warn-ledger/v1", "simil')
+        sem_torn = SemanticCache(threshold=0.90,
+                                 warn_ledger_path=ledger_path)
+        print("  崩溃撕裂最后一行后重读："
+              + format_ledger_summary(ledger_summary(sem_torn.warn_ledger),
+                                      sem_torn.warn_ledger_report)
+              + "——撕裂的只是尾巴，之前的样本一条不少")
 
 
 if __name__ == "__main__":

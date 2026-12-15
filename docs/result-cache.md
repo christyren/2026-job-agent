@@ -96,6 +96,16 @@ print(cache.stats())        # hits / misses / hit_rate / evictions / expired
 - **结论：0.90 先不挪**。修护栏后各阈值错发都是 0；警告区间 [0.85, 0.90) 里有 2 个样本、候选都对——但 0 错 / 2 样本的 95% 置信上界仍有 **78%**（三分法则：0 错 n 样本，上界 ≈ 3/n）。「没观察到错」不等于「安全」；`recommend()` 写死规矩：攒满 30 条零分歧的 warn 样本（上界降到约 10%）才谈放宽。
 - **验证**：单元测试 **405 个全部通过**（原 397 + 新 8：标题护栏 3、warn 账本 1、校准 4）；评分 eval 10/10、batch eval 10/10、planner eval 7/7 不变；demo 多第 9 段（只改标题陷阱）。
 
+## 迭代 39（2026-12-15）：warn 账本落盘（Append-only JSONL）
+
+- **问题**：迭代 38 的账本只在内存里——进程一重启，攒的调参样本全丢，「攒满 30 条零分歧样本才谈放宽 0.90」的时钟每次归零，永远攒不满。规矩写得再好，样本活不过重启就是空话。
+- **先分清两种数据**：`data/cache.json` 是**派生数据**（derived）——删了每个结论都能重算，丢的只是已省下的钱，所以迭代 32 让它加载失败就空缓存、还 gitignore。warn 事件是**观测**（observation）——「那天这个改写版相似度 0.895、候选是对的」，今天重跑量的是今天的评分器和缓存，昨天的观测算不回来。所以账本是真理型数据（和 `applications.json`、`agent_memory.json` 一类）：进 git、永不悄悄清零、坏行要报数不许吞。
+- **形状：append-only JSONL（WAL 形状）**：一行一个 JSON、只往文件尾追加、永不改写已有字节。写一条 warn 的代价是 O(一条)，不是整份 JSON 重写一遍的 O(全部)（写放大）；历史字节不在火线上，崩溃最多撕裂尾巴。每次追加 flush + fsync 后才返回——「记下了」= 在盘上，不是躺在 OS 缓冲里。`SemanticCache(warn_ledger_path=...)` 构造时先把旧样本读回来（样本活过重启），命中计数器照常清零（会话统计和观测的寿命不同，别混）；共享单例默认指向 `data/warn_ledger.jsonl`，不传路径 = 迭代 38 的纯会话账本（测试和 demo 用）。真实账本文件由第一次真 warn 创建，今天还没有——校准工具末尾会明说「no samples yet」。
+- **撕裂写（torn write）**：崩溃在追加中途，最后一行是半个 JSON。加载器跳过撕裂行/无效行并**计数上报**（`torn_lines` / `invalid_lines`），撕裂点之前的样本一条不少。和 cache.json 的「坏了就空」正相反——派生数据可以 fail-soft，真理数据必须 fail-loud 且保住能保的。
+- **重放幂等 + 样本独立性**：每条事件带 `event_id`（对观测内容哈希，不含时间戳）。同一观测重试/重放/重跑评分，id 相同，内存和加载器都去重。这不只是整洁：三分法则的置信上界假设样本**相互独立**——同一条 warn 复制 30 份是一条样本戴了 30 顶帽子，绝不能拿去放宽阈值。
+- **样本带条件戳**：事件记下当时的 `scorer_version` + `threshold` + `warn_threshold`。`cache_calibration.recommend_from_ledger()` 只数当前评分器版本、当前警告区间内的样本——heuristic-v1 的样本不是未来 LLM 评分器的证据，混着数等于两个总体都不描述。校准工具现在一并打印真实账本进度，「离 30 条还差多少」一条命令看清。
+- **验证**：单元测试 **421 个全部通过**（原 405 + 新 16：追加/加载往返、缺文件、撕裂行、无效行、去重、id 稳定性、重启后样本在而计数器清零、30 条门槛、旧版本样本不算证据）；评分 eval 10/10、batch eval 10/10、planner eval 7/7 不变；demo 多第 11 段（落盘 → 模拟重启 → 撕裂尾巴重读）。
+
 ## 参考
 - 文章：Atomic File Writes in Scripts: The Tempfile, fsync, Rename Pattern（bigiron.cc）——临时文件 + fsync + rename 三步、为什么临时文件必须和目标在同一目录（跨文件系统 rename 不原子）、close() 不等于落盘：https://www.bigiron.cc/guides/atomic-file-writes-in-scripts-tempfile-rename-fsync
 - LangChain 官方文档：LLM Caching（把模型调用结果按 prompt 缓存，同一招换了个名字）：https://python.langchain.com/docs/how_to/chat_model_caching/
@@ -104,3 +114,4 @@ print(cache.stats())        # hits / misses / hit_rate / evictions / expired
 - 文章：Semantic Caching for LLM Apps: How It Works, How It Breaks（DragonflyDB，2026-12）——实测 120 对提示：意思相反的对子相似度中位数 0.94，比真正复述的 0.80 还高，0.85 阈值下 90% 的否定句和 70% 的改数字句都会被错命中；十行数字/日期检查能拦住全部改数字错误、租户过滤能隔开租户，但没有便宜护栏能拦住否定——和今天「相似度量的是词重叠、结论依赖的是哪些词变了」是同一结论：https://www.dragonflydb.io/guides/semantic-caching-for-llm-apps
 - 文章：Semantic LLM Caching: Cut Cost Without Wrong Answers（explainx.ai）——两级架构（精确哈希 → 语义近命中 → 未命中）+ 安全合规一节：**相似度落在 warn band 与 accept threshold 之间的进人工复核队列**、每小时插 canary 提示测漂移、审计日志记 prompt 哈希/近邻 ID/相似度/人工覆盖标志；另有一条可直接用的口径：没有放之四海皆准的阈值，从 0.92 附近保守起步，只在人工复核认可错误率后才往下调——和今天 [0.85, 0.90) 警告区间是同一设计：https://explainx.ai/blog/semantic-caching-llm-apps-cost-latency-guide-2026
 - 文章：Is semantic caching safe for LLM apps? Hit rates, risks, tests（infro.io）——按相似度分段量 false-hit rate、报置信上界不报点估计、先影子模式跑（算 would-be hit、仍调模型、比对两个答案）再真发；「0 错 / 60 对」在 95% 置信下仍可能有约 5% 的真实错发率——和今天 warn 账本 + 校准扫描 + 三分法则同一套：https://infro.io/blog/is-semantic-caching-safe-for-llm-apps-hit-rates-risks-tests
+- 文章：Write-Ahead Log Explained: Build One in 30 Lines（blog.jatin510.dev）——从「整份快照覆盖写、崩溃丢全部」到「原地改、毁掉已提交记录」再到「只追加变更日志」三步推导：追加是 O(变更) 不是 O(N)、已提交字节永不在火线上、崩溃只伤在飞的那条；和今天 warn 账本的 JSONL 形状同一套：https://blog.jatin510.dev/write-ahead-log-explained-build-crash-safe-durability-in-30-lines
