@@ -129,6 +129,23 @@ event is truth-like -- an observation that cannot be recomputed --
 unlike data/cache.json, which is derived and may fail soft to empty.
 See job_agent/warn_ledger.py for the full reasoning. No path given =
 session-only ledger, exactly iteration 38 behaviour (tests, demo).
+
+Iteration 40 (2026-12-16) -- the body-location guard. The location
+FIELD is already in the non-text snapshot, so "Seattle, WA" ->
+"Austin, TX" can never semantic-hit. But a repost can keep the field
+and move the job in the BODY: "... Sponsorship available. This role
+is based in Austin." Today's heuristic scorer reads only the field,
+so it cannot see that sentence; a future LLM scorer reads the whole
+JD and can. The guard rule from iterations 36/38 -- whatever the
+scorer reads, the guard must cover -- therefore extends to facts a
+scorer COULD read: decisive_flags gains "body_locations" (curated
+city terms found in the text) and "work_modes" (remote / hybrid /
+onsite). A body that gains or loses a city or a work mode is refused
+and re-scored, even at cosine ~0.95. Over-refusal is the known cost
+("remote debugging" in a JD would count as a work mode); a miss
+costs one scoring call, a false hit serves a verdict for a job in
+the wrong city. Old entries (flags without the new fields) can
+never semantic-match again, same conservative degradation.
 """
 from __future__ import annotations
 
@@ -245,6 +262,63 @@ def skill_terms(text: str) -> frozenset:
     return frozenset(found)
 
 
+# ------------------------------------------------- body location vocabulary
+# Iteration 40: cities + work modes mentioned in the JD BODY. Same
+# shape as SKILL_TERMS -- a curated list, whole-term match, edit it
+# when her target geography moves (Canada cities included: her
+# search now runs Canada-first). Deliberate exclusions: state
+# abbreviations ("wa", "ca" -- too ambiguous as bare tokens) and
+# "office" alone ("home office support" is a benefit, not a mode).
+LOCATION_TERMS = frozenset({
+    # US tech hubs she applies to
+    "seattle", "bellevue", "redmond", "kirkland", "portland",
+    "san francisco", "bay area", "silicon valley", "san jose",
+    "los angeles", "san diego", "new york", "austin", "denver",
+    "chicago", "boston", "atlanta", "dallas", "houston", "phoenix",
+    "salt lake city", "raleigh", "pittsburgh", "minneapolis",
+    # Canada (2026-12-15: Canada-first search)
+    "toronto", "vancouver", "waterloo", "ottawa", "montreal",
+    "calgary", "edmonton",
+})
+
+# Work mode is a location fact too: remote -> hybrid changes whether
+# the job is takeable at all. Spellings canonicalize to one term,
+# like postgresql -> postgres in the skill guard.
+_WORK_MODE_ALIASES = {
+    "remote": "remote", "hybrid": "hybrid",
+    "on-site": "onsite", "onsite": "onsite", "on site": "onsite",
+    "in-office": "onsite", "in office": "onsite",
+}
+
+_LOCATION_PATTERNS = {
+    term: re.compile(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])")
+    for term in LOCATION_TERMS
+}
+_WORK_MODE_PATTERNS = {
+    term: re.compile(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])")
+    for term in _WORK_MODE_ALIASES
+}
+
+
+def body_location_facts(text: str) -> dict:
+    """Location facts stated in the JD body (iteration 40).
+
+    "Based in Austin, hybrid" -> {"body_locations": ["austin"],
+    "work_modes": ["hybrid"]}. The location FIELD is guarded
+    separately by the non-text snapshot; this covers what the body
+    says, which today's heuristic scorer cannot read but an LLM
+    scorer would. Known over-refusal: "remote debugging" counts as
+    remote -- the guard refuses and re-scores rather than guess.
+    """
+    text = _norm_text(text)
+    cities = sorted(t for t, p in _LOCATION_PATTERNS.items()
+                    if p.search(text))
+    modes = sorted({_WORK_MODE_ALIASES[t]
+                    for t, p in _WORK_MODE_PATTERNS.items()
+                    if p.search(text)})
+    return {"body_locations": cities, "work_modes": modes}
+
+
 # ------------------------------------------------------------------ vectors
 def tokenize(text: str) -> list[str]:
     """Lowercase, split on non-alphanumerics, drop stopwords.
@@ -354,6 +428,7 @@ def decisive_flags(job: dict) -> dict:
         "long_description": len(str(job.get("description", ""))) >= 80,
         "skills": sorted(skill_terms(text)),
         **title_facts(job),  # iteration 38: title_role + target_title
+        **body_location_facts(text),  # iteration 40: body city + mode
     }
 
 

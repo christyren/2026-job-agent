@@ -10,8 +10,12 @@ from job_agent.cache_calibration import (
 from job_agent.scoring import heuristic_scorer
 from job_agent.semantic_cache import (
     SemanticCache,
+    body_location_facts,
     cached_score_job_semantic,
+    canonical_job_text,
+    cosine_similarity,
     decisive_flags,
+    tf_vector,
     title_facts,
 )
 
@@ -105,6 +109,51 @@ class TestCalibration(unittest.TestCase):
         self.assertAlmostEqual(false_hit_upper_bound(0, 30), 0.095, places=2)
         self.assertEqual(false_hit_upper_bound(1, 30), 1.0)
         self.assertEqual(false_hit_upper_bound(0, 0), 1.0)
+
+
+class TestBodyLocationGuard(unittest.TestCase):
+    """Iteration 40: city / work mode stated in the JD body."""
+
+    def test_body_city_added_refused_despite_high_similarity(self):
+        # Location FIELD stays Seattle; only the body moves the job.
+        sem = SemanticCache()
+        cached_score_job_semantic(BASE, PREFS, heuristic_scorer, sem, now=1000.0)
+        moved = dict(BASE, description=BASE["description"]
+                     + " This role is based in Austin.")
+        sim = cosine_similarity(tf_vector(canonical_job_text(BASE)),
+                                tf_vector(canonical_job_text(moved)))
+        self.assertGreater(sim, 0.90)         # similarity alone would serve
+        _, kind, _ = cached_score_job_semantic(
+            moved, PREFS, heuristic_scorer, sem, now=1001.0)
+        self.assertEqual(kind, "fresh")       # the guard refuses anyway
+
+    def test_work_mode_change_changes_flags(self):
+        remote = dict(BASE, description=BASE["description"] + " Fully remote.")
+        hybrid = dict(BASE, description=BASE["description"] + " Hybrid role.")
+        self.assertNotEqual(decisive_flags(remote), decisive_flags(hybrid))
+
+    def test_same_city_and_mode_reworded_keeps_flags(self):
+        a = dict(BASE, description=BASE["description"]
+                 + " Based in Seattle, remote friendly.")
+        b = dict(BASE, description=BASE["description"]
+                 + " Seattle based, remote friendly.")
+        self.assertEqual(decisive_flags(a), decisive_flags(b))
+
+    def test_onsite_spellings_canonicalize(self):
+        self.assertEqual(body_location_facts("on-site in Toronto"),
+                         {"body_locations": ["toronto"],
+                          "work_modes": ["onsite"]})
+        self.assertEqual(body_location_facts("in office, Toronto"),
+                         body_location_facts("onsite, Toronto"))
+
+    def test_calibration_pair_13_guard_blocked(self):
+        rows = {r["id"]: r for r in run_calibration()}
+        row = rows["body-austin"]
+        self.assertGreaterEqual(row["similarity"], 0.95)
+        self.assertFalse(row["guards_pass"])
+        # Candidate happens to be "correct" only because today's
+        # heuristic scorer cannot read the body -- luck, not safety.
+        self.assertTrue(row["candidate_correct"])
 
 
 if __name__ == "__main__":

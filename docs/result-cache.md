@@ -106,6 +106,14 @@ print(cache.stats())        # hits / misses / hit_rate / evictions / expired
 - **样本带条件戳**：事件记下当时的 `scorer_version` + `threshold` + `warn_threshold`。`cache_calibration.recommend_from_ledger()` 只数当前评分器版本、当前警告区间内的样本——heuristic-v1 的样本不是未来 LLM 评分器的证据，混着数等于两个总体都不描述。校准工具现在一并打印真实账本进度，「离 30 条还差多少」一条命令看清。
 - **验证**：单元测试 **421 个全部通过**（原 405 + 新 16：追加/加载往返、缺文件、撕裂行、无效行、去重、id 稳定性、重启后样本在而计数器清零、30 条门槛、旧版本样本不算证据）；评分 eval 10/10、batch eval 10/10、planner eval 7/7 不变；demo 多第 11 段（落盘 → 模拟重启 → 撕裂尾巴重读）。
 
+## 迭代 40（2026-12-16）：正文地点护栏（Body-Location Guard）
+
+- **问题**：地点**字段**早就在非文本快照里（Seattle → Austin 字段变了，语义缓存绝不命中）。但重贴可以字段不动、只在**正文**里搬家：末尾加一句 "This role is based in Austin." 今天的启发式评分器只读字段、看不见这句；未来的 LLM 评分器读全文、看得见。迭代 36/38 的规矩是「评分器读什么，护栏就得管什么」——今天把它扩到「评分器**可能**读什么」：为还没换上的评分器先把护栏立好。
+- **做法**：`decisive_flags` 多两个字段——`body_locations`（正文里出现的城市，策展词表 `LOCATION_TERMS`，含加拿大城市：她 12/15 改加拿大优先，词表跟着走）+ `work_modes`（remote / hybrid / onsite，on-site、in-office 等拼写统一记成 onsite）。整词匹配，和技能词护栏同一招。故意不收：州缩写（wa/ca 裸词太歧义）、单独的 "office"（"home office support" 是福利不是工作模式）。
+- **校准第 13 对当场说明问题**：body-austin 相似度 **0.957、全场最高**，护栏 FAIL；候选结论标着 correct——但那只是因为今天的评分器看不见正文，**对得靠运气、不靠安全**。阈值扫描不受影响（护栏先筛，扫描只数护栏通过的），建议仍是保持 0.90、warn 样本 2 条离 30 还远。
+- **已知代价**：多拒。"remote debugging" 会被算成 remote、城市名当人名也会误伤——拒绝的代价是一次重新评分（约 $0.011），错发的代价是拿西雅图的结论投奥斯汀的岗。旧条目 flags 里没有新字段，永远语义匹配不上，精确命中照常（保守退化，和迭代 36/38 同一条）。
+- **验证**：单元测试 **426 个全部通过**（原 421 + 新 5：正文加城市高相似度仍拒绝、remote→hybrid flags 变、同城同模式改写 flags 不变、onsite 拼写统一、校准第 13 对护栏拦下）；评分 eval 10/10 不变。
+
 ## 参考
 - 文章：Atomic File Writes in Scripts: The Tempfile, fsync, Rename Pattern（bigiron.cc）——临时文件 + fsync + rename 三步、为什么临时文件必须和目标在同一目录（跨文件系统 rename 不原子）、close() 不等于落盘：https://www.bigiron.cc/guides/atomic-file-writes-in-scripts-tempfile-rename-fsync
 - LangChain 官方文档：LLM Caching（把模型调用结果按 prompt 缓存，同一招换了个名字）：https://python.langchain.com/docs/how_to/chat_model_caching/
@@ -115,3 +123,4 @@ print(cache.stats())        # hits / misses / hit_rate / evictions / expired
 - 文章：Semantic LLM Caching: Cut Cost Without Wrong Answers（explainx.ai）——两级架构（精确哈希 → 语义近命中 → 未命中）+ 安全合规一节：**相似度落在 warn band 与 accept threshold 之间的进人工复核队列**、每小时插 canary 提示测漂移、审计日志记 prompt 哈希/近邻 ID/相似度/人工覆盖标志；另有一条可直接用的口径：没有放之四海皆准的阈值，从 0.92 附近保守起步，只在人工复核认可错误率后才往下调——和今天 [0.85, 0.90) 警告区间是同一设计：https://explainx.ai/blog/semantic-caching-llm-apps-cost-latency-guide-2026
 - 文章：Is semantic caching safe for LLM apps? Hit rates, risks, tests（infro.io）——按相似度分段量 false-hit rate、报置信上界不报点估计、先影子模式跑（算 would-be hit、仍调模型、比对两个答案）再真发；「0 错 / 60 对」在 95% 置信下仍可能有约 5% 的真实错发率——和今天 warn 账本 + 校准扫描 + 三分法则同一套：https://infro.io/blog/is-semantic-caching-safe-for-llm-apps-hit-rates-risks-tests
 - 文章：Write-Ahead Log Explained: Build One in 30 Lines（blog.jatin510.dev）——从「整份快照覆盖写、崩溃丢全部」到「原地改、毁掉已提交记录」再到「只追加变更日志」三步推导：追加是 O(变更) 不是 O(N)、已提交字节永不在火线上、崩溃只伤在飞的那条；和今天 warn 账本的 JSONL 形状同一套：https://blog.jatin510.dev/write-ahead-log-explained-build-crash-safe-durability-in-30-lines
+- 文章：LLM Semantic Caching: Keys, Calibration, and Invalidation（QubitTool）——安全命中是两道门：硬范围字段先精确相等，再对文本做校准过的语义比较；「嵌入只是缓存身份的一个字段，每个能改变答案的非语义输入都要进分区/过滤」——和今天正文地点进 decisive_flags 是同一设计：https://qubittool.com/blog/llm-semantic-caching-production-guide

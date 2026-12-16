@@ -1,5 +1,5 @@
 {
-  "note": "Iteration 38 calibration pairs: one base JD, 12 reposts. Each pair is labelled by running the real scorer on both versions -- candidate_correct means serving the base verdict for the repost would have been indistinguishable (same verdict AND confidence). Guards decide trust, similarity decides confidence; the sweep in cache_calibration.py shows what each threshold would have served.",
+  "note": "Iteration 38 calibration pairs: one base JD, 13 reposts (pair 13 added iteration 40). Each pair is labelled by running the real scorer on both versions -- candidate_correct means serving the base verdict for the repost would have been indistinguishable (same verdict AND confidence). Guards decide trust, similarity decides confidence; the sweep in cache_calibration.py shows what each threshold would have served.",
   "prefs": {"skills": ["java", "kafka", "aws", "distributed systems"],
             "preferred_locations": ["Seattle"], "min_base_usd": 150000,
             "exclude_role_types": ["frontend-only", "mobile-only", "data-science-only"]},
@@ -31,6 +31,8 @@
     {"id": "no-sponsorship", "note": "sponsorship sentence dropped (confidence flips)",
      "description": "We are looking for a backend engineer to build distributed systems in Java on AWS with Kafka event streaming and REST API design."},
     {"id": "kafka-rabbitmq", "note": "one decisive skill swapped: Kafka -> RabbitMQ",
-     "description": "We are looking for a backend engineer to build distributed systems in Java on AWS with RabbitMQ event streaming and REST API design. Sponsorship available for work authorization."}
+     "description": "We are looking for a backend engineer to build distributed systems in Java on AWS with RabbitMQ event streaming and REST API design. Sponsorship available for work authorization."},
+    {"id": "body-austin", "note": "iteration 40: location field stays Seattle, body adds based in Austin (heuristic scorer cannot see it, an LLM scorer would)",
+     "description": "We are looking for a backend engineer to build distributed systems in Java on AWS with Kafka event streaming and REST API design. Sponsorship available for work authorization. This role is based in Austin."}
   ]
 }
