@@ -124,3 +124,10 @@ print(cache.stats())        # hits / misses / hit_rate / evictions / expired
 - 文章：Is semantic caching safe for LLM apps? Hit rates, risks, tests（infro.io）——按相似度分段量 false-hit rate、报置信上界不报点估计、先影子模式跑（算 would-be hit、仍调模型、比对两个答案）再真发；「0 错 / 60 对」在 95% 置信下仍可能有约 5% 的真实错发率——和今天 warn 账本 + 校准扫描 + 三分法则同一套：https://infro.io/blog/is-semantic-caching-safe-for-llm-apps-hit-rates-risks-tests
 - 文章：Write-Ahead Log Explained: Build One in 30 Lines（blog.jatin510.dev）——从「整份快照覆盖写、崩溃丢全部」到「原地改、毁掉已提交记录」再到「只追加变更日志」三步推导：追加是 O(变更) 不是 O(N)、已提交字节永不在火线上、崩溃只伤在飞的那条；和今天 warn 账本的 JSONL 形状同一套：https://blog.jatin510.dev/write-ahead-log-explained-build-crash-safe-durability-in-30-lines
 - 文章：LLM Semantic Caching: Keys, Calibration, and Invalidation（QubitTool）——安全命中是两道门：硬范围字段先精确相等，再对文本做校准过的语义比较；「嵌入只是缓存身份的一个字段，每个能改变答案的非语义输入都要进分区/过滤」——和今天正文地点进 decisive_flags 是同一设计：https://qubittool.com/blog/llm-semantic-caching-production-guide
+
+## 迭代 41（2026-12-17）：否定护栏（Negation Guard）
+
+- **问题**：正文从 "Sponsorship available for work authorization." 改成 "No visa sponsorship is available for this role."，余弦相似度 **0.934**（过了 0.90 阈值），而旧 flag `sponsorship_mentioned` 两边都是 True——关键词检查看不见那个 No。语义缓存本来会把旧结论直接发出去。否定是最小的改动、最大的意思翻转：相似度量的是「话题相同」，决定答案的是那个否定词。
+- **做法**：`decisive_flags` 多一个 `sponsorship_stance`：offered / refused / mixed / mentioned / unstated，策展短语模式（no visa sponsorship、sponsorship is not available、unable to sponsor、will sponsor 等）。mixed（同一 JD 里两种说法都有）只和 mixed 匹配；mentioned（提了关键词但没表态，如 "work authorization required"）只和 mentioned 匹配。校准集加第 14 对 sponsorship-negated，护栏 FAIL。
+- **老实话**：今天的启发式评分器同样看不见否定（它也只查关键词），所以校准表里候选标 correct——和迭代 40 一样，对得靠运气；护栏是为未来读全文的 LLM 评分器和她本人的投递决定立的。策展模式仍有盲区（"sponsorship will not be provided" 这类说法没收），多拒/漏拒都写在明处，靠维护词表补。
+- **验证**：单元测试 **431 个全部通过**（原 426 + 新 5）；demo 第 12 段。

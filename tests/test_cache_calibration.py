@@ -15,6 +15,7 @@ from job_agent.semantic_cache import (
     canonical_job_text,
     cosine_similarity,
     decisive_flags,
+    sponsorship_stance,
     tf_vector,
     title_facts,
 )
@@ -154,6 +155,60 @@ class TestBodyLocationGuard(unittest.TestCase):
         # Candidate happens to be "correct" only because today's
         # heuristic scorer cannot read the body -- luck, not safety.
         self.assertTrue(row["candidate_correct"])
+
+
+class TestSponsorshipNegationGuard(unittest.TestCase):
+    """Iteration 41: mentioned != offered; a 'no' flips the meaning."""
+
+    def test_stance_values(self):
+        self.assertEqual(sponsorship_stance("Sponsorship available."),
+                         "offered")
+        self.assertEqual(sponsorship_stance("No visa sponsorship."),
+                         "refused")
+        self.assertEqual(
+            sponsorship_stance("Sponsorship is not available."), "refused")
+        self.assertEqual(sponsorship_stance("We will sponsor work visas."),
+                         "offered")
+        self.assertEqual(sponsorship_stance("Work authorization required."),
+                         "mentioned")
+        self.assertEqual(sponsorship_stance("Great benefits."), "unstated")
+
+    def test_negated_repost_refused_despite_high_similarity(self):
+        sem = SemanticCache()
+        cached_score_job_semantic(BASE, PREFS, heuristic_scorer, sem, now=1000.0)
+        negated = dict(BASE, description=BASE["description"].replace(
+            "Sponsorship available for work authorization.",
+            "No visa sponsorship is available for this role."))
+        sim = cosine_similarity(tf_vector(canonical_job_text(BASE)),
+                                tf_vector(canonical_job_text(negated)))
+        self.assertGreater(sim, 0.90)         # similarity alone would serve
+        # The old keyword flag is identical on both sides...
+        self.assertTrue(decisive_flags(BASE)["sponsorship_mentioned"])
+        self.assertTrue(decisive_flags(negated)["sponsorship_mentioned"])
+        # ...the stance is what differs, and the guard refuses.
+        self.assertNotEqual(decisive_flags(BASE)["sponsorship_stance"],
+                            decisive_flags(negated)["sponsorship_stance"])
+        _, kind, _ = cached_score_job_semantic(
+            negated, PREFS, heuristic_scorer, sem, now=1001.0)
+        self.assertEqual(kind, "fresh")
+
+    def test_same_stance_reworded_keeps_flags(self):
+        a = dict(BASE, description=BASE["description"])
+        b = dict(BASE, description=BASE["description"].replace(
+            "Sponsorship available for work authorization.",
+            "Visa sponsorship is offered."))
+        self.assertEqual(decisive_flags(a), decisive_flags(b))
+
+    def test_mixed_stance_only_matches_mixed(self):
+        mixed = ("Sponsorship available for some roles. "
+                 "No visa sponsorship for this team.")
+        self.assertEqual(sponsorship_stance(mixed), "mixed")
+
+    def test_calibration_pair_14_guard_blocked(self):
+        rows = {r["id"]: r for r in run_calibration()}
+        row = rows["sponsorship-negated"]
+        self.assertGreaterEqual(row["similarity"], 0.90)
+        self.assertFalse(row["guards_pass"])
 
 
 if __name__ == "__main__":

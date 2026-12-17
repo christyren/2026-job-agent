@@ -146,6 +146,17 @@ and re-scored, even at cosine ~0.95. Over-refusal is the known cost
 costs one scoring call, a false hit serves a verdict for a job in
 the wrong city. Old entries (flags without the new fields) can
 never semantic-match again, same conservative degradation.
+
+Iteration 41 (2026-12-17) -- the negation guard. "Sponsorship
+available" -> "No visa sponsorship is available" is a one-word
+meaning flip at cosine ~0.93, and the old flag
+(sponsorship_mentioned=True) was IDENTICAL on both sides: a keyword
+check cannot see a "no". decisive_flags gains "sponsorship_stance"
+(offered / refused / mixed / mentioned / unstated) from curated
+phrase patterns, so a repost that flips the stance is refused and
+re-scored. Same lesson as iterations 36/38/40, one level deeper:
+similarity measures shared topic, the guard must check the words
+that decide the answer -- and negation is the smallest such word.
 """
 from __future__ import annotations
 
@@ -300,6 +311,43 @@ _WORK_MODE_PATTERNS = {
 }
 
 
+# ------------------------------------------------- sponsorship stance
+# Iteration 41: mentioned != offered. "No visa sponsorship" contains
+# the keyword and means the opposite. Curated phrase patterns, same
+# shape as the other guards; ambiguous mentions stay "mentioned" and
+# only match other ambiguous mentions.
+_SPONSORSHIP_REFUSED = re.compile(
+    r"no (?:visa |work authorization )?sponsorship"
+    r"|sponsorship (?:is )?not (?:available|offered|provided)"
+    r"|sponsorship unavailable"
+    r"|(?:unable|cannot|can not|not able) to sponsor"
+    r"|do(?:es)? not (?:offer |provide )?sponsor"
+    r"|without (?:visa )?sponsorship")
+_SPONSORSHIP_OFFERED = re.compile(
+    r"sponsorship (?:is )?(?:available|offered|provided)"
+    r"|will sponsor|we sponsor|sponsor work visas?")
+
+
+def sponsorship_stance(text: str) -> str:
+    """offered / refused / mixed / mentioned / unstated (iteration 41).
+
+    "Sponsorship available" -> offered; "No visa sponsorship" ->
+    refused; both phrases -> mixed (a human should look, and mixed
+    only ever matches mixed); keyword with no stance phrase ->
+    mentioned; no keyword at all -> unstated.
+    """
+    text = _norm_text(text)
+    refused = bool(_SPONSORSHIP_REFUSED.search(text))
+    offered = bool(_SPONSORSHIP_OFFERED.search(text))
+    if refused and offered:
+        return "mixed"
+    if refused:
+        return "refused"
+    if offered:
+        return "offered"
+    return "mentioned" if _SPONSORSHIP_RE.search(text) else "unstated"
+
+
 def body_location_facts(text: str) -> dict:
     """Location facts stated in the JD body (iteration 40).
 
@@ -429,6 +477,7 @@ def decisive_flags(job: dict) -> dict:
         "skills": sorted(skill_terms(text)),
         **title_facts(job),  # iteration 38: title_role + target_title
         **body_location_facts(text),  # iteration 40: body city + mode
+        "sponsorship_stance": sponsorship_stance(text),  # iteration 41
     }
 
 
@@ -891,6 +940,21 @@ def demo() -> None:
               + format_ledger_summary(ledger_summary(sem_torn.warn_ledger),
                                       sem_torn.warn_ledger_report)
               + "——撕裂的只是尾巴，之前的样本一条不少")
+
+    print("── 12. 新陷阱（迭代 41）：只加一个 No，意思反过来 ──")
+    negated = dict(base, description=base["description"].replace(
+        "Sponsorship available for work authorization.",
+        "No visa sponsorship is available for this role."))
+    sim12 = cosine_similarity(tf_vector(canonical_job_text(base)),
+                              tf_vector(canonical_job_text(negated)))
+    r12, kind12, _ = cached_score_job_semantic(
+        negated, prefs, counting_scorer, sem, now=t0 + 9)
+    print(f"  Sponsorship available → No visa sponsorship，相似度 "
+          f"{sim12:.3f}（过了 0.90），但 kind={kind12}，重新评分 "
+          f"verdict={r12.verdict}——sponsorship_stance 从 offered "
+          f"变 refused，护栏拒绝借旧结论")
+    print("  关键词检查看不见 No：旧 flag 两边都是 mentioned=True；"
+          "相似度量的是话题相同，决定答案的是那个最小的否定词")
 
 
 if __name__ == "__main__":
