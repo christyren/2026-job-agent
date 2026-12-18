@@ -11,6 +11,7 @@ from job_agent.scoring import heuristic_scorer
 from job_agent.semantic_cache import (
     SemanticCache,
     body_location_facts,
+    body_years_required,
     cached_score_job_semantic,
     canonical_job_text,
     cosine_similarity,
@@ -207,6 +208,56 @@ class TestSponsorshipNegationGuard(unittest.TestCase):
     def test_calibration_pair_14_guard_blocked(self):
         rows = {r["id"]: r for r in run_calibration()}
         row = rows["sponsorship-negated"]
+        self.assertGreaterEqual(row["similarity"], 0.90)
+        self.assertFalse(row["guards_pass"])
+
+
+class TestBodyYearsGuard(unittest.TestCase):
+    """Iteration 42: one digit crosses her max-4-years line."""
+
+    def test_extraction_shapes(self):
+        self.assertEqual(
+            body_years_required("Requires 3+ years of experience."), [3])
+        self.assertEqual(
+            body_years_required("At least 5 years building backends."), [5])
+        self.assertEqual(
+            body_years_required("Minimum of 2 years of relevant "
+                                "experience."), [2])
+        self.assertEqual(body_years_required("Great benefits."), [])
+
+    def test_unrelated_numbers_do_not_fire(self):
+        # Company age / benefits numbers are not requirements.
+        self.assertEqual(
+            body_years_required("Founded 10 years ago. 401(k) match."),
+            [])
+
+    def test_digit_flip_refused_despite_near_identical_text(self):
+        sem = SemanticCache()
+        years3 = dict(BASE, description=BASE["description"]
+                      + " Requires 3+ years of experience.")
+        cached_score_job_semantic(years3, PREFS, heuristic_scorer, sem,
+                                  now=1000.0)
+        years8 = dict(years3, description=years3["description"].replace(
+            "3+ years", "8+ years"))
+        sim = cosine_similarity(tf_vector(canonical_job_text(years3)),
+                                tf_vector(canonical_job_text(years8)))
+        self.assertGreater(sim, 0.95)         # one digit, topic identical
+        self.assertEqual(decisive_flags(years3)["body_years"], [3])
+        self.assertEqual(decisive_flags(years8)["body_years"], [8])
+        _, kind, _ = cached_score_job_semantic(
+            years8, PREFS, heuristic_scorer, sem, now=1001.0)
+        self.assertEqual(kind, "fresh")
+
+    def test_same_years_reworded_keeps_flags(self):
+        a = dict(BASE, description=BASE["description"]
+                 + " Requires 3+ years of experience.")
+        b = dict(BASE, description=BASE["description"]
+                 + " At least 3 years of experience required.")
+        self.assertEqual(decisive_flags(a), decisive_flags(b))
+
+    def test_calibration_pair_15_guard_blocked(self):
+        rows = {r["id"]: r for r in run_calibration()}
+        row = rows["body-years-8"]
         self.assertGreaterEqual(row["similarity"], 0.90)
         self.assertFalse(row["guards_pass"])
 

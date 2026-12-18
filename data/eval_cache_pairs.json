@@ -1,5 +1,5 @@
 {
-  "note": "Iteration 38 calibration pairs: one base JD, 14 reposts (pair 13 added iteration 40, pair 14 iteration 41). Each pair is labelled by running the real scorer on both versions -- candidate_correct means serving the base verdict for the repost would have been indistinguishable (same verdict AND confidence). Guards decide trust, similarity decides confidence; the sweep in cache_calibration.py shows what each threshold would have served.",
+  "note": "Iteration 38 calibration pairs: one base JD, 15 reposts (pair 13 added iteration 40, pair 14 iteration 41, pair 15 iteration 42). Each pair is labelled by running the real scorer on both versions -- candidate_correct means serving the base verdict for the repost would have been indistinguishable (same verdict AND confidence). Guards decide trust, similarity decides confidence; the sweep in cache_calibration.py shows what each threshold would have served.",
   "prefs": {"skills": ["java", "kafka", "aws", "distributed systems"],
             "preferred_locations": ["Seattle"], "min_base_usd": 150000,
             "exclude_role_types": ["frontend-only", "mobile-only", "data-science-only"]},
@@ -35,6 +35,8 @@
     {"id": "body-austin", "note": "iteration 40: location field stays Seattle, body adds based in Austin (heuristic scorer cannot see it, an LLM scorer would)",
      "description": "We are looking for a backend engineer to build distributed systems in Java on AWS with Kafka event streaming and REST API design. Sponsorship available for work authorization. This role is based in Austin."},
     {"id": "sponsorship-negated", "note": "iteration 41: sponsorship available -> NO visa sponsorship (one-word meaning flip, keyword flag identical)",
-     "description": "We are looking for a backend engineer to build distributed systems in Java on AWS with Kafka event streaming and REST API design. No visa sponsorship is available for this role."}
+     "description": "We are looking for a backend engineer to build distributed systems in Java on AWS with Kafka event streaming and REST API design. No visa sponsorship is available for this role."},
+    {"id": "body-years-8", "note": "iteration 42: body adds Requires 8+ years of experience (field years_required stays 3; crosses her max-4 line)",
+     "description": "We are looking for a backend engineer to build distributed systems in Java on AWS with Kafka event streaming and REST API design. Sponsorship available for work authorization. Requires 8+ years of experience."}
   ]
 }

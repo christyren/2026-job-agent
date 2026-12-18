@@ -348,6 +348,42 @@ def sponsorship_stance(text: str) -> str:
     return "mentioned" if _SPONSORSHIP_RE.search(text) else "unstated"
 
 
+# ------------------------------------------------- body years required
+# Iteration 42: numbers are the other classic blind spot. The
+# years_required FIELD is guarded by the non-text snapshot, but a
+# repost can keep the field and change the body: "3+ years of
+# experience" -> "8+ years of experience" is one digit, cosine
+# ~0.99, and it crosses her max-4-years line. Similarity measures
+# topic; the digit decides. So the years stated in the body are
+# extracted and must match exactly, same shape as the other guards.
+# Only experience-context numbers count: "founded 10 years ago" and
+# "401(k)" must not fire. Spelled-out numbers ("five years") are a
+# known blind spot of the curated patterns, maintained like the
+# other vocabularies.
+_BODY_YEARS_PATTERNS = (
+    re.compile(r"(\d{1,2})\s*\+?\s*(?:years|yrs)\.?\s+(?:of\s+)?"
+               r"(?:relevant\s+|professional\s+|industry\s+|software\s+|"
+               r"backend\s+|engineering\s+|hands-on\s+)*experience"),
+    re.compile(r"(?:at least|minimum(?: of)?|min\.?)\s+(\d{1,2})\s*\+?\s*"
+               r"(?:years|yrs)"),
+    re.compile(r"experience[:\s]+(\d{1,2})\s*\+?\s*(?:years|yrs)"),
+)
+
+
+def body_years_required(text: str) -> list[int]:
+    """Years-of-experience numbers stated in the JD body (iteration 42).
+
+    "Requires 3+ years of experience" -> [3]; "at least 5 years" ->
+    [5]; no such statement -> []. Sorted unique, compared as a
+    whole: any added, dropped or changed number refuses the hit.
+    """
+    text = _norm_text(text)
+    found = set()
+    for pattern in _BODY_YEARS_PATTERNS:
+        found.update(int(n) for n in pattern.findall(text))
+    return sorted(found)
+
+
 def body_location_facts(text: str) -> dict:
     """Location facts stated in the JD body (iteration 40).
 
@@ -478,6 +514,7 @@ def decisive_flags(job: dict) -> dict:
         **title_facts(job),  # iteration 38: title_role + target_title
         **body_location_facts(text),  # iteration 40: body city + mode
         "sponsorship_stance": sponsorship_stance(text),  # iteration 41
+        "body_years": body_years_required(text),  # iteration 42
     }
 
 
@@ -955,6 +992,23 @@ def demo() -> None:
           f"变 refused，护栏拒绝借旧结论")
     print("  关键词检查看不见 No：旧 flag 两边都是 mentioned=True；"
           "相似度量的是话题相同，决定答案的是那个最小的否定词")
+
+    print("── 13. 新陷阱（迭代 42）：只改一个数字，3 年变 8 年 ──")
+    years3 = dict(base, description=base["description"]
+                  + " Requires 3+ years of experience.")
+    cached_score_job_semantic(years3, prefs, counting_scorer, sem,
+                              now=t0 + 10)
+    years8 = dict(years3, description=years3["description"].replace(
+        "3+ years", "8+ years"))
+    sim13 = cosine_similarity(tf_vector(canonical_job_text(years3)),
+                              tf_vector(canonical_job_text(years8)))
+    r13, kind13, _ = cached_score_job_semantic(
+        years8, prefs, counting_scorer, sem, now=t0 + 11)
+    print(f"  3+ years → 8+ years，相似度 {sim13:.3f}（几乎没变），"
+          f"但 kind={kind13}，重新评分 verdict={r13.verdict}"
+          "——body_years 从 [3] 变 [8]，护栏拒绝借旧结论")
+    print("  字段 years_required 两边都是 3、快照全过；决定答案的是"
+          "正文里那个数字，它正好跨过她 4 年以下那条线")
 
 
 if __name__ == "__main__":

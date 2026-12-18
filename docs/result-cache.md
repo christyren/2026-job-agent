@@ -131,3 +131,11 @@ print(cache.stats())        # hits / misses / hit_rate / evictions / expired
 - **做法**：`decisive_flags` 多一个 `sponsorship_stance`：offered / refused / mixed / mentioned / unstated，策展短语模式（no visa sponsorship、sponsorship is not available、unable to sponsor、will sponsor 等）。mixed（同一 JD 里两种说法都有）只和 mixed 匹配；mentioned（提了关键词但没表态，如 "work authorization required"）只和 mentioned 匹配。校准集加第 14 对 sponsorship-negated，护栏 FAIL。
 - **老实话**：今天的启发式评分器同样看不见否定（它也只查关键词），所以校准表里候选标 correct——和迭代 40 一样，对得靠运气；护栏是为未来读全文的 LLM 评分器和她本人的投递决定立的。策展模式仍有盲区（"sponsorship will not be provided" 这类说法没收），多拒/漏拒都写在明处，靠维护词表补。
 - **验证**：单元测试 **431 个全部通过**（原 426 + 新 5）；demo 第 12 段。
+
+## 迭代 42（2026-12-18）：正文年限护栏（Body-Years Guard）
+
+- **问题**：`years_required` **字段**早就在非文本快照里，但重贴可以字段不动、只改**正文**："Requires 3+ years of experience" → "8+ years"，正好跨过她 4 年以下那条线。更狠的是实测相似度 **1.000**——`tokenize` 丢弃单字符 token，单个数字对 TF 向量完全隐形，两版文本在相似度眼里一模一样。数字和否定（迭代 41）是语义相似度的两大经典盲区：相似度量话题，决定答案的是最小的那个 token。
+- **做法**：`decisive_flags` 多一个 `body_years`——`body_years_required()` 用三条策展模式抽正文里的年限要求（"3+ years of experience" / "at least 5 years" / "experience: 3 years"），排序去重后整表比较，增、删、改任一数字都拒绝。只认经验语境的数字："founded 10 years ago"、"401(k)" 不触发。校准集加第 15 对 body-years-8（正文加 8+ years、字段仍 3），相似度 **0.978、全场最高**，护栏 FAIL；候选标 correct 仍是运气（启发式评分器读字段不读正文），护栏为读全文的评分器和她本人的投递决定而立。
+- **老实话**：拼写数字（"five years of experience"）是已知盲区，策展模式没收；范围写法（"3-5 years"）只抽到 5。维护方式和其它词表一样：发现一种说法补一条模式，写在明处。
+- **验证**：单元测试 **436 个全部通过**（原 431 + 新 5）；demo 第 13 段（3→8 相似度 1.000 仍拒绝）。
+- 参考：Semantic cache correctness（Aether Gateway）——embedding 分不清 "2+2" 和 "2+3"，解法不是调阈值而是加一道与阈值无关的硬护栏：数字/日期/否定/实体抽成指纹、必须精确相等才许命中，和今天 `body_years` 进 `decisive_flags` 同一设计：https://ashish-codejourney.github.io/aether-gateway/docs/design/cache-correctness/
