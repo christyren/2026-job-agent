@@ -139,3 +139,11 @@ print(cache.stats())        # hits / misses / hit_rate / evictions / expired
 - **老实话**：拼写数字（"five years of experience"）是已知盲区，策展模式没收；范围写法（"3-5 years"）只抽到 5。维护方式和其它词表一样：发现一种说法补一条模式，写在明处。
 - **验证**：单元测试 **436 个全部通过**（原 431 + 新 5）；demo 第 13 段（3→8 相似度 1.000 仍拒绝）。
 - 参考：Semantic cache correctness（Aether Gateway）——embedding 分不清 "2+2" 和 "2+3"，解法不是调阈值而是加一道与阈值无关的硬护栏：数字/日期/否定/实体抽成指纹、必须精确相等才许命中，和今天 `body_years` 进 `decisive_flags` 同一设计：https://ashish-codejourney.github.io/aether-gateway/docs/design/cache-correctness/
+
+## 迭代 43（2026-12-19）：warn 账本 eval/trace 字段 + critic 分歧率分账
+
+- **问题**：账本只记 `agree` 一个布尔。分歧有两种，代价完全不同：`verdict_flip`（match → no_match，借了旧答案就会做错决定）和 `confidence_only`（match 0.95 → match 0.80，决定不变、把握变小）。只报一个总分歧率，调阈值时分不清危险在哪。
+- **做法**：新 warn 事件多三个字段——`disagreement_kind`（agree / confidence_only / verdict_flip）、`confidence_delta`、`trace_id`（join 到 run trace，查这条样本是哪次运行产的）。字段是**加法式 schema 演进**：旧行没有这三个字段照样合法，汇总时现推导 kind；新行若盖了章就必须自洽，章和 verdict 对不上按损坏行拒绝。`trace_id` 故意不进 `event_id`：同一观测在两次运行里出现，仍是一条独立样本。
+- **critic 小实验**（`cache_calibration.disagreement_breakdown`，新评分当 critic 审候选）：校准集 15 对总分歧率 20.0%（2 对结论翻转 + 1 对只有信心变），但分账后——3 对全在护栏 FAIL 的 7 对里（42.9%），护栏通过的 8 对分歧率 0.0%，warn band 2 对全同意。只看总数会把「护栏在工作」误读成「缓存很危险」；切片（by kind、by guard）才是 eval 的基本功。样本仍太少，阈值 0.90 不动、30 条规矩不变。
+- **验证**：单元测试 **443 个全部通过**（原 436 + 新 7）；demo 第 14 段。
+- 参考：LLM-as-Judge for Agents（menuagentic）——judge/critic 是要校准的测量仪器，分歧率本身就是可靠性指标；和今天「先分账再谈率」同一思路：https://menuagentic.com/operations/evaluation-and-observability/llm-as-judge-for-agents

@@ -50,6 +50,12 @@ Concepts for today:
   future LLM scorer, and a warn at floor 0.85 is a different
   population from a warn at floor 0.80. Calibration filters on the
   stamp instead of mixing populations and hoping.
+
+Iteration 43 (2026-12-19): eval/trace fields. Each new event also
+stamps disagreement_kind (agree / confidence_only / verdict_flip),
+confidence_delta, and trace_id (join key to the run trace). The
+fields are additive: pre-43 lines without them still load, and
+ledger_summary derives the kind for them. Threshold unchanged.
 """
 from __future__ import annotations
 
@@ -67,6 +73,34 @@ LEDGER_FORMAT = "job-agent-warn-ledger/v1"
 
 VERDICTS = ("match", "no_match", "needs_review")
 
+# Iteration 43: not all disagreements cost the same. A verdict_flip
+# (match -> no_match) changes what she would DO; a confidence_only
+# wobble (match 0.95 -> match 0.80) changes how sure we are, not the
+# decision. One blended disagreement rate hides which one you have.
+DISAGREEMENT_KINDS = ("agree", "confidence_only", "verdict_flip")
+
+
+def disagreement_kind(candidate_verdict: str, candidate_confidence: float,
+                      fresh_verdict: str, fresh_confidence: float) -> str:
+    """Classify candidate-vs-fresh: agree / confidence_only / verdict_flip."""
+    if candidate_verdict != fresh_verdict:
+        return "verdict_flip"
+    if candidate_confidence != fresh_confidence:
+        return "confidence_only"
+    return "agree"
+
+
+def event_disagreement_kind(event: dict) -> str:
+    """Kind for any event, deriving it for pre-iteration-43 lines.
+
+    Schema evolution rule: new fields are additive and optional on
+    read, so an old ledger line stays a valid sample forever; the
+    summary derives what the old writer did not stamp.
+    """
+    return event.get("disagreement_kind") or disagreement_kind(
+        event["candidate_verdict"], event["candidate_confidence"],
+        event["fresh_verdict"], event["fresh_confidence"])
+
 
 def _event_id(fields: dict) -> str:
     """Stable id for one observation (see module docstring: dedupe)."""
@@ -77,7 +111,8 @@ def _event_id(fields: dict) -> str:
 def make_warn_event(job: dict, similarity: float, candidate, fresh,
                     scorer_version: str, threshold: float,
                     warn_threshold: float,
-                    now: float | None = None) -> dict:
+                    now: float | None = None,
+                    trace_id: str = "") -> dict:
     """Build one ledger event: candidate vs fresh, conditions stamped.
 
     ``agree`` means verdict AND confidence both match -- serving the
@@ -97,6 +132,17 @@ def make_warn_event(job: dict, similarity: float, candidate, fresh,
         "fresh_confidence": fresh.confidence,
         "agree": (candidate.verdict == fresh.verdict
                   and candidate.confidence == fresh.confidence),
+        # Iteration 43 eval/trace fields: WHAT KIND of disagreement,
+        # how far confidence moved, and which run produced the sample
+        # (trace_id joins this line to data/traces.jsonl). trace_id is
+        # deliberately NOT in event_id below: the same observation in
+        # two runs is still one independent sample.
+        "disagreement_kind": disagreement_kind(
+            candidate.verdict, candidate.confidence,
+            fresh.verdict, fresh.confidence),
+        "confidence_delta": round(
+            fresh.confidence - candidate.confidence, 3),
+        "trace_id": trace_id,
         "scorer_version": scorer_version,
         "threshold": threshold,
         "warn_threshold": warn_threshold,
@@ -144,6 +190,26 @@ def validate_warn_event(raw) -> dict:
                and raw["candidate_confidence"] == raw["fresh_confidence"])
     if raw["agree"] != derived:
         raise ValueError("agree does not match candidate vs fresh")
+    # Iteration 43 fields are optional on read (old lines predate
+    # them) but, when present, must be self-consistent -- a stamped
+    # kind that contradicts the verdicts is corrupt, not a sample.
+    if "disagreement_kind" in raw:
+        expected = disagreement_kind(
+            raw["candidate_verdict"], raw["candidate_confidence"],
+            raw["fresh_verdict"], raw["fresh_confidence"])
+        if raw["disagreement_kind"] != expected:
+            raise ValueError("disagreement_kind does not match "
+                             "candidate vs fresh")
+    if "confidence_delta" in raw:
+        delta = raw["confidence_delta"]
+        if not isinstance(delta, (int, float)) or isinstance(delta, bool):
+            raise ValueError("confidence_delta must be a number")
+        if abs(delta - (raw["fresh_confidence"]
+                        - raw["candidate_confidence"])) > 0.001:
+            raise ValueError("confidence_delta does not match "
+                             "candidate vs fresh")
+    if "trace_id" in raw and not isinstance(raw["trace_id"], str):
+        raise ValueError("trace_id must be a string")
     return raw
 
 
@@ -222,13 +288,25 @@ def ledger_summary(events: list[dict],
             and (warn_floor is None or e["similarity"] >= warn_floor)
             and (threshold is None or e["similarity"] < threshold)]
     disagreed = sum(1 for e in rows if not e["agree"])
-    return {"samples": len(rows), "agreed": len(rows) - disagreed,
-            "disagreed": disagreed}
+    kinds = [event_disagreement_kind(e) for e in rows]
+    n = len(rows)
+    return {"samples": n, "agreed": n - disagreed,
+            "disagreed": disagreed,
+            "verdict_flips": kinds.count("verdict_flip"),
+            "confidence_only": kinds.count("confidence_only"),
+            # Rates are None (not 0.0) with no samples: "no evidence"
+            # and "measured zero" must never print the same.
+            "disagreement_rate": round(disagreed / n, 3) if n else None,
+            "verdict_flip_rate": (round(kinds.count("verdict_flip") / n, 3)
+                                  if n else None)}
 
 
 def format_ledger_summary(summary: dict, report: dict | None = None) -> str:
     line = (f"warn 账本：{summary['samples']} 条样本，候选对 "
             f"{summary['agreed']} 条 / 错 {summary['disagreed']} 条")
+    if summary.get("disagreed"):
+        line += (f"（结论翻转 {summary.get('verdict_flips', 0)} 条 / "
+                 f"只有信心变 {summary.get('confidence_only', 0)} 条）")
     if report and (report["torn_lines"] or report["invalid_lines"]
                    or report["duplicates"]):
         line += (f"（加载时跳过撕裂行 {report['torn_lines']}、"

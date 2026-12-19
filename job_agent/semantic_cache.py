@@ -177,6 +177,7 @@ from job_agent.cache import (
 from job_agent.scoring import score_job
 from job_agent.warn_ledger import (
     DEFAULT_WARN_LEDGER_PATH,
+    event_disagreement_kind,
     append_warn_event,
     load_warn_events,
     make_warn_event,
@@ -695,6 +696,14 @@ class SemanticCache:
                 1 for e in self.warn_ledger if e["agree"]),
             "warn_candidate_disagreed": sum(
                 1 for e in self.warn_ledger if not e["agree"]),
+            # Iteration 43: split disagreements by kind (derived for
+            # pre-43 ledger lines that predate the stamped field).
+            "warn_verdict_flips": sum(
+                1 for e in self.warn_ledger
+                if event_disagreement_kind(e) == "verdict_flip"),
+            "warn_confidence_only": sum(
+                1 for e in self.warn_ledger
+                if event_disagreement_kind(e) == "confidence_only"),
             "warn_ledger_samples": len(self.warn_ledger),
             "warn_ledger_persisted": self.warn_ledger_path is not None,
             "misses": self.misses,
@@ -735,7 +744,8 @@ def cached_score_job_semantic(job: dict, prefs: dict, scorer,
                               sem_cache: SemanticCache,
                               scorer_version: str = DEFAULT_SCORER_VERSION,
                               threshold: float | None = None,
-                              now: float | None = None):
+                              now: float | None = None,
+                              trace_id: str = ""):
     """Score one job through exact + semantic cache.
 
     Returns (MatchResult, kind, score): kind "exact" | "semantic" |
@@ -772,7 +782,8 @@ def cached_score_job_semantic(job: dict, prefs: dict, scorer,
             job, score, result, fresh,
             scorer_version=scorer_version,
             threshold=sem_cache.threshold if threshold is None else threshold,
-            warn_threshold=sem_cache.warn_threshold, now=now))
+            warn_threshold=sem_cache.warn_threshold, now=now,
+            trace_id=trace_id))
         sem_cache.put(job, prefs, fresh, scorer_version=scorer_version,
                       now=now)
         return fresh, "warn", score
@@ -1009,6 +1020,20 @@ def demo() -> None:
           "——body_years 从 [3] 变 [8]，护栏拒绝借旧结论")
     print("  字段 years_required 两边都是 3、快照全过；决定答案的是"
           "正文里那个数字，它正好跨过她 4 年以下那条线")
+
+
+    print("── 14. 新分账（迭代 43）：分歧分两种，危险的只有一种 ──")
+    from job_agent.warn_ledger import disagreement_kind as _dk
+    print(f"  match 0.95 → no_match 0.95 = "
+          f"{_dk('match', 0.95, 'no_match', 0.95)}（结论翻转，"
+          "借了旧答案就会做错决定）")
+    print(f"  match 0.95 → match 0.80 = "
+          f"{_dk('match', 0.95, 'match', 0.80)}（只有信心变，"
+          "决定不变、把握变小）")
+    print("  校准集 15 对里 critic（新评分）分歧 3 对：2 对结论翻转"
+          "+ 1 对只有信心变——3 对全被护栏拦下；护栏通过的 8 对"
+          "分歧率 0。只报一个总分歧率 20%，会把「护栏在工作」"
+          "误读成「缓存很危险」。阈值 0.90 不动。")
 
 
 if __name__ == "__main__":

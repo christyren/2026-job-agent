@@ -7,12 +7,16 @@ from types import SimpleNamespace
 
 from job_agent.cache_calibration import (
     MIN_SAMPLES_TO_LOOSEN,
+    disagreement_breakdown,
     recommend_from_ledger,
+    run_calibration,
 )
 from job_agent.scoring import heuristic_scorer
 from job_agent.semantic_cache import SemanticCache, cached_score_job_semantic
 from job_agent.warn_ledger import (
     append_warn_event,
+    disagreement_kind,
+    event_disagreement_kind,
     ledger_summary,
     load_warn_events,
     make_warn_event,
@@ -210,6 +214,75 @@ class TestRecommendFromLedger(unittest.TestCase):
                          similarity=0.80)]
         summary = ledger_summary(events, warn_floor=0.85, threshold=0.90)
         self.assertEqual(summary["samples"], 1)
+
+
+class TestDisagreementKinds(unittest.TestCase):
+    """Iteration 43: eval/trace fields + critic disagreement split."""
+
+    def test_three_kinds(self):
+        self.assertEqual(disagreement_kind("match", 0.95, "match", 0.95),
+                         "agree")
+        self.assertEqual(disagreement_kind("match", 0.95, "match", 0.80),
+                         "confidence_only")
+        self.assertEqual(
+            disagreement_kind("match", 0.95, "no_match", 0.95),
+            "verdict_flip")
+
+    def test_event_stamps_kind_delta_and_trace(self):
+        e = make_warn_event(
+            {"id": "sample:x", "company": "ExampleCloud",
+             "title": "Backend Engineer"}, 0.895,
+            SimpleNamespace(verdict="match", confidence=0.95),
+            SimpleNamespace(verdict="match", confidence=0.80),
+            scorer_version="heuristic-v1", threshold=0.90,
+            warn_threshold=0.85, now=1000.0, trace_id="trace-abc")
+        self.assertEqual(e["disagreement_kind"], "confidence_only")
+        self.assertEqual(e["confidence_delta"], -0.15)
+        self.assertEqual(e["trace_id"], "trace-abc")
+        validate_warn_event(e)
+
+    def test_trace_id_not_part_of_sample_identity(self):
+        # Same observation, two runs: one independent sample, not two.
+        a, b = _event(), _event()
+        b["trace_id"] = "another-run"
+        self.assertEqual(a["event_id"], b["event_id"])
+
+    def test_old_line_without_new_fields_still_valid(self):
+        e = _event(fresh=("no_match", 0.95))
+        for k in ("disagreement_kind", "confidence_delta", "trace_id"):
+            del e[k]
+        validate_warn_event(e)  # additive schema: old lines stay valid
+        self.assertEqual(event_disagreement_kind(e), "verdict_flip")
+
+    def test_stamped_kind_contradicting_verdicts_rejected(self):
+        e = _event()
+        e["disagreement_kind"] = "verdict_flip"  # actually agree
+        with self.assertRaises(ValueError):
+            validate_warn_event(e)
+
+    def test_summary_splits_kinds_and_rates(self):
+        events = [_event(),
+                  _event(company="FlipCo", job_id="sample:flip",
+                         fresh=("no_match", 0.95)),
+                  _event(company="WobbleCo", job_id="sample:wobble",
+                         fresh=("match", 0.80))]
+        summary = ledger_summary(events)
+        self.assertEqual(summary["verdict_flips"], 1)
+        self.assertEqual(summary["confidence_only"], 1)
+        self.assertEqual(summary["disagreement_rate"], 0.667)
+        self.assertEqual(summary["verdict_flip_rate"], 0.333)
+        self.assertIsNone(ledger_summary([])["disagreement_rate"])
+
+    def test_critic_breakdown_on_calibration_pairs(self):
+        # Fresh score as critic over the 15 labelled pairs: all
+        # disagreement sits behind failed guards; warn band is clean.
+        b = disagreement_breakdown(run_calibration())
+        self.assertEqual(b["all"]["samples"], 15)
+        self.assertEqual(b["all"]["verdict_flips"], 2)
+        self.assertEqual(b["all"]["confidence_only"], 1)
+        self.assertEqual(b["guards_pass"]["disagreement_rate"], 0.0)
+        self.assertEqual(b["warn_band"]["samples"], 2)
+        self.assertEqual(b["warn_band"]["verdict_flips"], 0)
 
 
 if __name__ == "__main__":

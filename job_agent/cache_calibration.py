@@ -52,6 +52,7 @@ from job_agent.cache import DEFAULT_SCORER_VERSION
 from job_agent.scoring import heuristic_scorer, score_job
 from job_agent.warn_ledger import (
     DEFAULT_WARN_LEDGER_PATH,
+    disagreement_kind,
     format_ledger_summary,
     ledger_summary,
     load_warn_events,
@@ -105,6 +106,9 @@ def run_calibration(data: dict | None = None) -> list[dict]:
             "fresh_confidence": fresh.confidence,
             "candidate_correct": (candidate.verdict == fresh.verdict
                                   and candidate.confidence == fresh.confidence),
+            "disagreement_kind": disagreement_kind(
+                candidate.verdict, candidate.confidence,
+                fresh.verdict, fresh.confidence),
         })
     return rows
 
@@ -212,6 +216,8 @@ def format_calibration(rows: list[dict]) -> str:
     rec = recommend(rows)
     lines.append(f"recommendation: {rec['action']} threshold "
                  f"{rec['threshold']:.2f} -- {rec['why']}")
+    lines.append(format_disagreement_breakdown(
+        disagreement_breakdown(rows)))
     return "\n".join(lines)
 
 
@@ -230,6 +236,49 @@ def main() -> None:
         rec = recommend_from_ledger(events)
         print("real " + format_ledger_summary(summary, report)
               + f" -- {rec['action']}: {rec['why']}")
+
+
+
+def disagreement_breakdown(rows: list[dict]) -> dict:
+    """Critic experiment (iteration 43): fresh score = critic.
+
+    One blended disagreement rate is a trap: slice it by KIND
+    (verdict_flip vs confidence_only) and by whether the guards
+    passed. A flip the guards already refuse is the system working;
+    a flip inside the guard-passing warn band is the dangerous one.
+    """
+    def slice_(subset):
+        kinds = [r["disagreement_kind"] for r in subset]
+        n = len(subset)
+        return {"samples": n,
+                "agree": kinds.count("agree"),
+                "confidence_only": kinds.count("confidence_only"),
+                "verdict_flips": kinds.count("verdict_flip"),
+                "disagreement_rate": (round(
+                    (n - kinds.count("agree")) / n, 3) if n else None)}
+    return {
+        "all": slice_(rows),
+        "guards_pass": slice_([r for r in rows if r["guards_pass"]]),
+        "guards_fail": slice_([r for r in rows if not r["guards_pass"]]),
+        "warn_band": slice_([r for r in rows if r["guards_pass"]
+                             and DEFAULT_WARN_THRESHOLD <= r["similarity"]
+                             < DEFAULT_SEMANTIC_THRESHOLD]),
+    }
+
+
+def format_disagreement_breakdown(b: dict) -> str:
+    def line(name, d):
+        rate = ("n/a" if d["disagreement_rate"] is None
+                else f"{d['disagreement_rate']:.1%}")
+        return (f"  {name:<12} n={d['samples']:<3} agree={d['agree']} "
+                f"confidence_only={d['confidence_only']} "
+                f"verdict_flip={d['verdict_flips']} "
+                f"disagreement={rate}")
+    return ("\ncritic disagreement breakdown (fresh score as critic):\n"
+            + "\n".join([line("all pairs", b["all"]),
+                          line("guards pass", b["guards_pass"]),
+                          line("guards FAIL", b["guards_fail"]),
+                          line("warn band", b["warn_band"])]))
 
 
 if __name__ == "__main__":
